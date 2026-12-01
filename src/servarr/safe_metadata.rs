@@ -84,13 +84,42 @@ impl FileMetadata {
         })
     }
 
-    pub(super) fn apply(&self, file: &File) -> Result<()> {
+    fn fallback_mode_safe(&self) -> bool {
+        let bits = self.mode & 0o7;
+        self.mode & 0o7000 == 0
+            && (self.mode >> 3) & 0o7 == bits
+            && (self.mode >> 6) & 0o7 == bits
+            && self
+                .attrs
+                .iter()
+                .all(|(name, _)| name.starts_with(b"user."))
+    }
+
+    pub(super) fn apply(&self, file: &File) -> Result<u32> {
         let fd = file.as_raw_fd();
         let current = file.metadata()?;
+        let mut expected_uid = self.uid;
         if (current.uid(), current.gid()) != (self.uid, self.gid)
             && unsafe { libc::fchown(fd, self.uid, self.gid) } != 0
         {
-            return Err(std::io::Error::last_os_error()).context("preserving owner and group");
+            let error = std::io::Error::last_os_error();
+            // Equal permissions in all three classes prevent group membership
+            // from changing ordinary mode-bit access for either owner. Unknown
+            // non-user xattrs may encode other access rules, so reject them.
+            let eligible = error.raw_os_error() == Some(libc::EPERM)
+                && current.uid() == unsafe { libc::geteuid() }
+                && current.uid() != self.uid
+                && self.fallback_mode_safe();
+            if !eligible {
+                return Err(error).context("preserving owner and group");
+            }
+            if current.gid() != self.gid
+                && unsafe { libc::fchown(fd, !0 as libc::uid_t, self.gid) } != 0
+            {
+                return Err(std::io::Error::last_os_error())
+                    .context("preserving group for ownership fallback");
+            }
+            expected_uid = current.uid();
         }
         // Keep owner write permission while setting user xattrs. Apply the
         // access ACL last because it may remove that permission itself.
@@ -142,7 +171,7 @@ impl FileMetadata {
             return Err(std::io::Error::last_os_error()).context("preserving file timestamps");
         }
         let actual = file.metadata()?;
-        if actual.uid() != self.uid
+        if actual.uid() != expected_uid
             || actual.gid() != self.gid
             || actual.mode() & 0o7777 != self.mode
             || actual.atime() != self.atime
@@ -153,7 +182,7 @@ impl FileMetadata {
         {
             bail!("filesystem metadata could not be preserved exactly");
         }
-        Ok(())
+        Ok(expected_uid)
     }
 
     pub(super) fn manifest(
@@ -163,14 +192,46 @@ impl FileMetadata {
         dev: u64,
         ino: u64,
         size: u64,
+        rollback_uid: u32,
     ) -> Value {
         fn hex(bytes: &[u8]) -> String {
             bytes.iter().map(|b| format!("{b:02x}")).collect()
         }
         json!({"version": 1, "original_path_hex": hex(original_path), "sha256": hex(hash), "dev": dev, "ino": ino, "size": size,
-            "uid": self.uid, "gid": self.gid, "mode": self.mode,
+            "uid": self.uid, "original_uid": self.uid, "rollback_uid": rollback_uid,
+            "expected_output_uid": rollback_uid, "gid": self.gid, "mode": self.mode,
             "atime": [self.atime, self.atime_ns], "mtime": [self.mtime, self.mtime_ns],
             "ctime_informational": [self.ctime, self.ctime_ns],
             "xattrs": self.attrs.iter().map(|(name, value)| json!({"name_hex": hex(name), "value_hex": hex(value)})).collect::<Vec<_>>() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_rejects_unequal_permissions_special_bits_and_acl() {
+        let file = tempfile::tempfile().unwrap();
+        let mut metadata = FileMetadata::capture(&file).unwrap();
+        metadata.attrs.clear();
+        metadata.mode = 0o666;
+        assert!(metadata.fallback_mode_safe());
+        metadata
+            .attrs
+            .push((b"user.test".to_vec(), b"value".to_vec()));
+        assert!(metadata.fallback_mode_safe());
+        for mode in [0o644, 0o646, 0o4666, 0o2666, 0o1666] {
+            metadata.mode = mode;
+            assert!(!metadata.fallback_mode_safe(), "mode {mode:o}");
+        }
+        metadata.mode = 0o666;
+        metadata
+            .attrs
+            .push((b"system.posix_acl_access".to_vec(), vec![]));
+        assert!(!metadata.fallback_mode_safe());
+        metadata.attrs.pop();
+        metadata.attrs.push((b"security.selinux".to_vec(), vec![]));
+        assert!(!metadata.fallback_mode_safe());
     }
 }
