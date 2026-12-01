@@ -333,6 +333,162 @@ fn srt_timestamp_ms(timestamp: &str) -> i64 {
 }
 
 #[test]
+fn cli_mkv_without_ocr_fails_closed_for_selected_bitmap_subtitles(
+) -> Result<(), Box<dyn std::error::Error>> {
+    ensure_ffmpeg_present();
+    let tmp = TempDir::new()?;
+    let sup = tmp.path().join("synthetic.sup");
+    let input = tmp.path().join("input.mkv");
+    let config = tmp.path().join("config.toml");
+    fs::write(&sup, synthetic_pgs())?;
+    fs::write(&config, "")?;
+    let mux = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-copyts",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=160x120:rate=25:duration=5",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=sample_rate=44100:channel_layout=mono",
+            "-i",
+        ])
+        .arg(&sup)
+        .args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-map",
+            "2:s:0",
+            "-t",
+            "5",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            "-c:s",
+            "copy",
+            "-metadata:s:s:0",
+            "language=spa",
+        ])
+        .arg(&input)
+        .output()?;
+    assert!(
+        mux.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mux.stderr)
+    );
+    assert_eq!(count_bitmap_subtitle_streams(&input)?, 1);
+    let original = fs::read(&input)?;
+
+    for (name, extra_args, should_fail) in [
+        ("strict", vec!["--subtitle-failure-policy", "fail"], true),
+        ("default", vec![], false),
+        (
+            "skip-stream",
+            vec!["--subtitle-failure-policy", "skip-stream"],
+            false,
+        ),
+        (
+            "skip-mode",
+            vec!["--subtitle-failure-policy", "fail", "--sub-mode", "skip"],
+            false,
+        ),
+        (
+            "excluded-language",
+            vec![
+                "--subtitle-failure-policy",
+                "fail",
+                "--ocr-languages",
+                "eng",
+            ],
+            false,
+        ),
+    ] {
+        let output = tmp.path().join(format!("{name}.mkv"));
+        let run = Command::new(assert_cmd::cargo::cargo_bin!("direct_play_nice"))
+            .arg("--config-file")
+            .arg(&config)
+            .args([
+                "--hw-accel",
+                "none",
+                "-s",
+                "roku_express",
+                "--delete-source",
+            ])
+            .arg(if should_fail { "true" } else { "false" })
+            .args(extra_args)
+            .arg(&input)
+            .arg(&output)
+            .output()?;
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(!run.status.success(), should_fail, "{name}: {stderr}");
+        assert_eq!(fs::read(&input)?, original, "source changed: {name}");
+        if should_fail {
+            assert!(
+                stderr.contains("Selected bitmap subtitle stream"),
+                "{stderr}"
+            );
+            assert!(stderr.contains("no OCR side pass"), "{stderr}");
+            assert!(!output.exists(), "strict failure published output");
+        } else {
+            assert!(output.exists(), "no output for {name}: {stderr}");
+            assert_eq!(count_bitmap_subtitle_streams(&output)?, 0);
+        }
+    }
+
+    let ocr_output = tmp.path().join("with-ocr.mkv");
+    let external_ocr = if cfg!(windows) {
+        "cmd /C echo SYNTHETIC SAMPLE"
+    } else {
+        "echo SYNTHETIC SAMPLE"
+    };
+    let ocr = Command::new(assert_cmd::cargo::cargo_bin!("direct_play_nice"))
+        .arg("--config-file")
+        .arg(&config)
+        .args([
+            "--hw-accel",
+            "none",
+            "-s",
+            "roku_express",
+            "--delete-source",
+            "false",
+            "--subtitle-failure-policy",
+            "fail",
+            "--ocr-format",
+            "ass",
+            "--ocr-engine",
+            "external",
+            "--ocr-external-command",
+            external_ocr,
+        ])
+        .arg(&input)
+        .arg(&ocr_output)
+        .output()?;
+    assert!(
+        ocr.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ocr.stderr)
+    );
+    let path = CString::new(ocr_output.to_string_lossy().as_bytes())?;
+    let output_ctx = AVFormatContextInput::open(&path)?;
+    assert!(
+        output_ctx.streams().iter().any(|stream| {
+            let codec = stream.codecpar();
+            codec.codec_type == ffi::AVMEDIA_TYPE_SUBTITLE && codec.codec_id == ffi::AV_CODEC_ID_ASS
+        }),
+        "OCR output did not contain an ASS subtitle"
+    );
+    Ok(())
+}
+
+#[test]
 fn cli_synthetic_pgs_preserves_event_timing() -> Result<(), Box<dyn std::error::Error>> {
     ensure_ffmpeg_present();
     let tmp = TempDir::new()?;
@@ -362,8 +518,22 @@ fn cli_synthetic_pgs_preserves_event_timing() -> Result<(), Box<dyn std::error::
         ])
         .arg(&sup)
         .args([
-            "-map", "0:v:0", "-map", "1:a:0", "-map", "2:s:0", "-t", "5", "-c:v", "mpeg4", "-c:a",
-            "aac", "-c:s", "copy",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-map",
+            "2:s:0",
+            "-t",
+            "5",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            "-c:s",
+            "copy",
+            "-metadata:s:s:0",
+            "language=spa",
         ])
         .arg(&input)
         .output()?;
@@ -389,6 +559,8 @@ fn cli_synthetic_pgs_preserves_event_timing() -> Result<(), Box<dyn std::error::
             "none",
             "--sub-mode",
             "force",
+            "--subtitle-failure-policy",
+            "fail",
             "--ocr-engine",
             "external",
             "--ocr-format",
@@ -405,6 +577,27 @@ fn cli_synthetic_pgs_preserves_event_timing() -> Result<(), Box<dyn std::error::
         String::from_utf8_lossy(&run.stderr)
     );
     assert_eq!(count_mov_text_streams(&output)?, 1);
+    let filtered_output = tmp.path().join("filtered.mp4");
+    let filtered = Command::new(assert_cmd::cargo::cargo_bin!("direct_play_nice"))
+        .arg("--config-file")
+        .arg(&config)
+        .args([
+            "--hw-accel",
+            "none",
+            "--subtitle-failure-policy",
+            "fail",
+            "--ocr-languages",
+            "eng",
+        ])
+        .arg(&input)
+        .arg(&filtered_output)
+        .output()?;
+    assert!(
+        filtered.status.success(),
+        "filtered bitmap conversion failed:\n{}",
+        String::from_utf8_lossy(&filtered.stderr)
+    );
+    assert_eq!(count_mov_text_streams(&filtered_output)?, 0);
     let extract = Command::new("ffmpeg")
         .args(["-v", "error", "-y", "-i"])
         .arg(&output)

@@ -749,3 +749,176 @@ fn cli_skips_mov_text_encode_overflow_subtitle() -> Result<(), Box<dyn std::erro
 
     Ok(())
 }
+
+// Interpose FFmpeg only in the child process; this requires dynamically linked
+// libavcodec on Linux and adds no fault-injection hooks to production code.
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_subtitle_decoder_failures_respect_policy_and_preserve_source(
+) -> Result<(), Box<dyn std::error::Error>> {
+    ensure_ffmpeg_present();
+    let binary = assert_cmd::cargo::cargo_bin!("direct_play_nice");
+    let ldd = Command::new("ldd").arg(binary).output()?;
+    if !String::from_utf8_lossy(&ldd.stdout).contains("libavcodec.so") {
+        eprintln!("Skipping decoder interposition test: libavcodec is not dynamically linked");
+        return Ok(());
+    }
+
+    let tmp = TempDir::new_in(".")?;
+    let dir = tmp.path().canonicalize()?;
+    let config = dir.join("config.toml");
+    std::fs::write(&config, "")?;
+    let shim_source = dir.join("decoder_fault.c");
+    let shim = dir.join("decoder_fault.so");
+    std::fs::write(
+        &shim_source,
+        r#"
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct AVCodec AVCodec;
+typedef struct AVCodecContext AVCodecContext;
+typedef struct AVDictionary AVDictionary;
+
+const AVCodec *avcodec_find_decoder(int id) {
+    const AVCodec *(*real_find)(int) = dlsym(RTLD_NEXT, "avcodec_find_decoder");
+    const char *(*codec_name)(int) = dlsym(RTLD_NEXT, "avcodec_get_name");
+    const char *mode = getenv("DPN_TEST_DECODER_FAULT");
+    if (mode && !strcmp(mode, "missing") && !strcmp(codec_name(id), "subrip"))
+        return NULL;
+    return real_find(id);
+}
+
+static _Thread_local AVCodecContext *subtitle_context;
+
+AVCodecContext *avcodec_alloc_context3(const AVCodec *codec) {
+    AVCodecContext *(*real_alloc)(const AVCodec *) = dlsym(RTLD_NEXT, "avcodec_alloc_context3");
+    const AVCodec *(*find_by_name)(const char *) = dlsym(RTLD_NEXT, "avcodec_find_decoder_by_name");
+    AVCodecContext *ctx = real_alloc(codec);
+    if (codec && (codec == find_by_name("srt") || codec == find_by_name("subrip")))
+        subtitle_context = ctx;
+    else if (ctx == subtitle_context)
+        subtitle_context = NULL;
+    return ctx;
+}
+
+int avcodec_open2(AVCodecContext *ctx, const AVCodec *codec, AVDictionary **options) {
+    int (*real_open)(AVCodecContext *, const AVCodec *, AVDictionary **) = dlsym(RTLD_NEXT, "avcodec_open2");
+    const AVCodec *(*find_by_name)(const char *) = dlsym(RTLD_NEXT, "avcodec_find_decoder_by_name");
+    const char *mode = getenv("DPN_TEST_DECODER_FAULT");
+    if (mode && !strcmp(mode, "open") && (ctx == subtitle_context ||
+        (codec && (codec == find_by_name("srt") || codec == find_by_name("subrip")))))
+        return -22;
+    return real_open(ctx, codec, options);
+}
+"#,
+    )?;
+    assert!(Command::new("cc")
+        .args(["-shared", "-fPIC"])
+        .arg(&shim_source)
+        .arg("-o")
+        .arg(&shim)
+        .arg("-ldl")
+        .status()?
+        .success());
+
+    let subtitle = dir.join("input.srt");
+    std::fs::write(&subtitle, "1\n00:00:00,000 --> 00:00:00,800\nHello\n")?;
+    let fixture = dir.join("fixture.mkv");
+    assert!(Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=10:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=1000:sample_rate=44100:duration=1",
+            "-i"
+        ])
+        .arg(&subtitle)
+        .args([
+            "-map", "0:v:0", "-map", "1:a:0", "-map", "2:0", "-c:v", "mpeg4", "-pix_fmt",
+            "yuv420p", "-c:a", "mp2", "-c:s", "srt"
+        ])
+        .arg(&fixture)
+        .status()?
+        .success());
+    let original = std::fs::read(&fixture)?;
+
+    for (fault, reason) in [
+        ("missing", "decoder not available"),
+        ("open", "failed to open decoder"),
+    ] {
+        for (policy, sub_mode, should_fail) in [
+            (Some("fail"), None, true),
+            (None, None, false),
+            (Some("skip-stream"), None, false),
+            (Some("fail"), Some("skip"), false),
+        ] {
+            let suffix = format!(
+                "{fault}-{}-{}",
+                policy.unwrap_or("default"),
+                sub_mode.unwrap_or("auto")
+            );
+            let input = dir.join(format!("{suffix}.mkv"));
+            let output = dir.join(format!("{suffix}.mp4"));
+            std::fs::copy(&fixture, &input)?;
+            let mut cmd = Command::new(binary);
+            cmd.env("LD_PRELOAD", &shim)
+                .env("DPN_TEST_DECODER_FAULT", fault)
+                .arg("--config-file")
+                .arg(&config)
+                .args([
+                    "--hw-accel",
+                    "none",
+                    "--delete-source",
+                    if should_fail { "true" } else { "false" },
+                    "-s",
+                    "chromecast_1st_gen,chromecast_2nd_gen,chromecast_ultra",
+                ]);
+            if let Some(policy) = policy {
+                cmd.args(["--subtitle-failure-policy", policy]);
+            }
+            if let Some(mode) = sub_mode {
+                cmd.args(["--sub-mode", mode]);
+            }
+            let result = cmd.arg(&input).arg(&output).output()?;
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(!result.status.success(), should_fail, "{suffix}: {stderr}");
+            if sub_mode.is_none() {
+                assert!(
+                    stderr.contains(reason),
+                    "fault was not exercised ({suffix}): {stderr}"
+                );
+            } else {
+                assert!(
+                    stderr.contains("due to --sub-mode=skip"),
+                    "subtitle was not intentionally skipped ({suffix}): {stderr}"
+                );
+            }
+            if should_fail {
+                assert!(
+                    stderr.contains("subtitle-failure-policy=fail"),
+                    "{suffix}: {stderr}"
+                );
+                assert!(
+                    !output.exists(),
+                    "failed conversion published output: {suffix}"
+                );
+            } else {
+                assert!(
+                    output.exists(),
+                    "successful conversion produced no output: {suffix}"
+                );
+            }
+            assert_eq!(std::fs::read(&input)?, original, "source changed: {suffix}");
+        }
+    }
+    Ok(())
+}
