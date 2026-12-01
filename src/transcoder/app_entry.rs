@@ -50,6 +50,25 @@ pub(crate) fn run(mut args: Args, matches_snapshot: ArgMatches) -> Result<()> {
     if maybe_handle_probe_modes(&args)? {
         return Ok(());
     }
+    if args.servarr_strict_preservation != args.servarr_rollback_dir.is_some() {
+        bail!(
+            "--servarr-strict-preservation and --servarr-rollback-dir must be configured together"
+        );
+    }
+    if args.servarr_strict_preservation {
+        #[cfg(not(target_os = "linux"))]
+        bail!("strict Servarr preservation is supported only on Linux");
+        if args.servarr_language_audit
+            || args.servarr_language_check
+            || args.servarr_untagged_audio_language.is_some()
+            || args.servarr_untagged_subtitle_language.is_some()
+        {
+            bail!("strict Servarr preservation cannot run language audit, language check or pre-conversion retagging");
+        }
+        if args.ocr_write_srt_sidecar {
+            bail!("strict Servarr preservation does not support OCR sidecar writes");
+        }
+    }
     if args.servarr_language_audit {
         return run_servarr_language_audit(&args);
     }
@@ -58,6 +77,11 @@ pub(crate) fn run(mut args: Args, matches_snapshot: ArgMatches) -> Result<()> {
     if let IntegrationPreparation::Skip { reason } = &servarr_preparation {
         info!("{}", reason);
         return Ok(());
+    }
+    if args.servarr_strict_preservation
+        && matches!(servarr_preparation, IntegrationPreparation::None)
+    {
+        bail!("strict Servarr preservation requires a Servarr replacement plan, not explicit CLI paths");
     }
     log_servarr_context(&servarr_preparation);
 
@@ -422,7 +446,13 @@ fn run_batch(
 ) -> Result<()> {
     let run_queue = prepare_run_queue(servarr_preparation);
     for plan in run_queue {
-        run_conversion(&base_args, plan, &plex_refresher)?;
+        run_conversion(
+            &base_args,
+            plan,
+            &plex_refresher,
+            #[cfg(all(test, target_os = "linux"))]
+            None,
+        )?;
     }
     Ok(())
 }
@@ -431,6 +461,7 @@ fn run_conversion(
     base_args: &Args,
     plan: Option<ReplacePlan>,
     plex_refresher: &Option<plex::PlexRefresher>,
+    #[cfg(all(test, target_os = "linux"))] test_rollback_root: Option<&std::path::Path>,
 ) -> Result<()> {
     let mut args = base_args.clone();
 
@@ -636,6 +667,29 @@ fn run_conversion(
             cstr_to_path_buf(&staging.staged_cstring),
         ),
         None => (output_file, output_path),
+    };
+
+    #[cfg(target_os = "linux")]
+    let guard = if args.servarr_strict_preservation && !args.dry_run {
+        let plan = plan
+            .as_ref()
+            .context("strict preservation requires a replacement plan")?;
+        let rollback_dir = args
+            .servarr_rollback_dir
+            .as_deref()
+            .context("rollback directory is required")?;
+        #[cfg(test)]
+        let result = match test_rollback_root {
+            Some(root) => {
+                servarr::safe_replacement::Guard::start_for_test(plan, rollback_dir, root)
+            }
+            None => servarr::safe_replacement::Guard::start(plan, rollback_dir),
+        };
+        #[cfg(not(test))]
+        let result = servarr::safe_replacement::Guard::start(plan, rollback_dir);
+        Some(result?)
+    } else {
+        None
     };
 
     let mut needs_conversion = true;
@@ -891,7 +945,16 @@ fn run_conversion(
     if let Some(tmp_cstr) = temp_output_cstring.as_ref() {
         let tmp_path = cstr_to_path_buf(tmp_cstr);
         if tmp_path != output_path {
-            let _ = fs::remove_file(&tmp_path);
+            if args.servarr_strict_preservation {
+                if conversion_result.is_ok() {
+                    if let Err(err) = fs::remove_file(&tmp_path) {
+                        conversion_result =
+                            Err(err).context("removing guarded conversion staging file");
+                    }
+                }
+            } else {
+                let _ = fs::remove_file(&tmp_path);
+            }
         }
     }
 
@@ -907,6 +970,12 @@ fn run_conversion(
                 return Ok(());
             }
             let replaced_path = plan.input_path.clone();
+            #[cfg(target_os = "linux")]
+            let final_path = match guard {
+                Some(guard) => guard.finish(&plan)?,
+                None => plan.finalize_success()?,
+            };
+            #[cfg(not(target_os = "linux"))]
             let final_path = plan.finalize_success()?;
             if let Some(ref refresher) = plex_refresher {
                 if let Err(err) = refresher.refresh_replaced(&final_path, Some(&replaced_path)) {
@@ -920,11 +989,15 @@ fn run_conversion(
             Ok(())
         }
         (Some(plan), Err(err)) => {
-            if let Err(cleanup_err) = plan.abort_on_failure() {
-                warn!(
-                    "Failed to clean up after {:?} integration error: {}",
-                    plan.kind, cleanup_err
-                );
+            if !args.servarr_strict_preservation {
+                if let Err(cleanup_err) = plan.abort_on_failure() {
+                    warn!(
+                        "Failed to clean up after {:?} integration error: {}",
+                        plan.kind, cleanup_err
+                    );
+                }
+            } else {
+                warn!("Strict preservation left any staging output for manual inspection.");
             }
             Err(err)
         }
@@ -1133,6 +1206,153 @@ mod tests {
             temp_output_path,
             backup_path,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn strict_matroska_real_conversion_preserves_rollback() {
+        use std::os::fd::AsRawFd;
+        use std::process::Command;
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&base).unwrap();
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        let fd = fs::File::open(&base).unwrap();
+        if unsafe { libc::fstatfs(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+            return;
+        }
+        let magic = unsafe { stat.assume_init().f_type } as u64;
+        if !matches!(magic, 0xef53 | 0x58465342 | 0x9123683e)
+            || Command::new("ffmpeg").arg("-version").output().is_err()
+            || Command::new("ffprobe").arg("-version").output().is_err()
+        {
+            eprintln!("skipping real conversion test: filesystem or ffmpeg unavailable");
+            return;
+        }
+        let root = tempfile::Builder::new()
+            .prefix("dpn-actual-conversion-")
+            .tempdir_in(base)
+            .unwrap();
+        let mut command;
+        if unsafe { libc::geteuid() } == 0 {
+            if Command::new("setpriv").arg("--version").output().is_err() {
+                eprintln!("skipping real conversion test: setpriv unavailable");
+                return;
+            }
+            let path = CString::new(root.path().to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::chown(path.as_ptr(), 65534, 65534) }, 0);
+            command = Command::new("setpriv");
+            command
+                .args([
+                    "--reuid=65534",
+                    "--regid=65534",
+                    "--clear-groups",
+                    "--no-new-privs",
+                    "--",
+                ])
+                .arg(std::env::current_exe().unwrap());
+        } else {
+            command = Command::new(std::env::current_exe().unwrap());
+        }
+        let status = command.args(["--exact", "transcoder::app::app_entry::tests::child_strict_matroska_conversion_is_unprivileged", "--nocapture"])
+            .env("DPN_TEST_UNPRIVILEGED_CONVERSION_ROOT", root.path()).status().unwrap();
+        assert!(status.success());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn child_strict_matroska_conversion_is_unprivileged() {
+        use std::process::Command;
+        let Some(root) = std::env::var_os("DPN_TEST_UNPRIVILEGED_CONVERSION_ROOT") else {
+            return;
+        };
+        assert_ne!(
+            unsafe { libc::geteuid() },
+            0,
+            "conversion must not run as root"
+        );
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let capabilities = status
+            .lines()
+            .find_map(|line| line.strip_prefix("CapEff:"))
+            .unwrap()
+            .trim();
+        assert_eq!(
+            u64::from_str_radix(capabilities, 16).unwrap() & (1 << 21),
+            0
+        );
+        let root = PathBuf::from(root);
+        std::env::set_var("DIRECT_PLAY_NICE_LOCK_DIR", root.join("locks"));
+        let library = root.join("library");
+        let rollback = root.join("rollback");
+        fs::create_dir(&library).unwrap();
+        fs::create_dir(&rollback).unwrap();
+        let input = library.join("episode.mkv");
+        assert!(Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=64x64:rate=10:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=sample_rate=48000:duration=2",
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "mp2",
+                "-metadata:s:v:0",
+                "language=eng",
+                "-metadata:s:a:0",
+                "language=eng",
+                "-disposition:v:0",
+                "default",
+                "-disposition:a:0",
+                "default",
+                "-threads",
+                "1"
+            ])
+            .arg(&input)
+            .status()
+            .unwrap()
+            .success());
+        let probe = Command::new("ffprobe")
+            .args(["-v", "error", "-show_streams", "-of", "json"])
+            .arg(&input)
+            .output()
+            .unwrap();
+        let inventory: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        assert!(inventory["streams"][0].get("duration").is_none());
+        assert!(inventory["streams"][0]["tags"]["DURATION"].is_string());
+        let original = fs::read(&input).unwrap();
+        let final_path = library.join("episode.fixed.mp4");
+        let temp = servarr::staging_path_for(&final_path);
+        let plan = ReplacePlan {
+            kind: IntegrationKind::Sonarr,
+            event_type: "Download".into(),
+            display_name: None,
+            is_upgrade: None,
+            input_cstring: CString::new(input.to_str().unwrap()).unwrap(),
+            temp_output_cstring: CString::new(temp.to_str().unwrap()).unwrap(),
+            input_path: input.clone(),
+            final_output_path: final_path.clone(),
+            temp_output_path: temp,
+            backup_path: library.join("episode.direct-play-nice.bak.mkv"),
+        };
+        let mut args = Args::parse_from(["direct_play_nice", "--hw-accel", "none"]);
+        args.servarr_strict_preservation = true;
+        args.servarr_rollback_dir = Some(rollback.clone());
+        run_conversion(&args, Some(plan), &None, Some(&root)).expect("guarded real conversion");
+        assert!(!input.exists());
+        assert!(final_path.is_file());
+        let retained = fs::read_dir(&rollback)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "rollback"))
+            .unwrap();
+        assert_eq!(fs::read(retained).unwrap(), original);
     }
 
     #[test]

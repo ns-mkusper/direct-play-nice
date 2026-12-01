@@ -157,6 +157,17 @@ pub(crate) fn apply_config_overrides(args: &mut Args, cfg: &config::Config, matc
         }
     }
 
+    if !cli_value_provided(matches, "servarr_rollback_dir") {
+        if let Some(path) = &cfg.servarr_rollback_dir {
+            args.servarr_rollback_dir = Some(path.clone());
+        }
+    }
+    if !cli_value_provided(matches, "servarr_strict_preservation") {
+        if let Some(enabled) = cfg.servarr_strict_preservation {
+            args.servarr_strict_preservation = enabled;
+        }
+    }
+
     if !cli_value_provided(matches, "servarr_language_audit") {
         if let Some(enabled) = cfg.servarr_language_audit {
             args.servarr_language_audit = enabled;
@@ -453,6 +464,35 @@ mod tests {
         };
         apply_config_overrides(&mut args, &cfg, &matches);
         assert_eq!(args.servarr_output_extension.as_deref(), Some("mov"));
+    }
+
+    #[test]
+    fn strict_servarr_settings_are_opt_in_and_cli_path_wins() {
+        let (mut args, matches) = parse_args(&["direct_play_nice"]);
+        assert!(!args.servarr_strict_preservation);
+        assert!(args.servarr_rollback_dir.is_none());
+        let cfg = config::Config {
+            servarr_strict_preservation: Some(true),
+            servarr_rollback_dir: Some("/mnt/data4/from-config".into()),
+            ..Default::default()
+        };
+        apply_config_overrides(&mut args, &cfg, &matches);
+        assert!(args.servarr_strict_preservation);
+        assert_eq!(
+            args.servarr_rollback_dir.as_deref(),
+            Some(std::path::Path::new("/mnt/data4/from-config"))
+        );
+        let (mut args, matches) = parse_args(&[
+            "direct_play_nice",
+            "--servarr-rollback-dir",
+            "/mnt/data4/from-cli",
+        ]);
+        apply_config_overrides(&mut args, &cfg, &matches);
+        assert!(args.servarr_strict_preservation);
+        assert_eq!(
+            args.servarr_rollback_dir.as_deref(),
+            Some(std::path::Path::new("/mnt/data4/from-cli"))
+        );
     }
 
     #[test]

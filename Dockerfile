@@ -50,7 +50,7 @@ FROM debian:trixie-slim AS runtime
 ARG TARGETARCH
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl unzip libva2 libva-drm2 va-driver-all \
+    ca-certificates curl unzip ffmpeg libva2 libva-drm2 va-driver-all \
     && rm -rf /var/lib/apt/lists/*
 
 # Microsoft's CPU runtime package; update the checksum when changing the version.
@@ -79,7 +79,7 @@ ENV ORT_DYLIB_PATH=/opt/onnxruntime/lib/libonnxruntime.so \
     NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
 
 # Resolve even lazily bound symbols so incompatible shared libraries fail here.
-RUN LD_BIND_NOW=1 direct_play_nice --version
+RUN LD_BIND_NOW=1 direct_play_nice --version && LD_BIND_NOW=1 ffprobe -version
 
 VOLUME ["/config"]
 

@@ -86,6 +86,68 @@ under the `.bak` name; rename it back by hand.
 
 Already-compatible inputs produce no output and are left in place.
 
+### Optional strict replacement guard
+
+On Linux, set both options to enable a more conservative replacement path:
+
+```toml
+servarr_strict_preservation = true
+servarr_rollback_dir = "/mnt/data4/dpn-rollbacks"
+```
+
+You can also pass `--servarr-strict-preservation` and
+`--servarr-rollback-dir DIR`. Create the directory first and ensure that it is
+outside every Plex and Servarr library root. The guard does not discover library
+roots. It requires a path below `/mnt/data4`, with no symlink components, and
+accepts local ext4, XFS, and Btrfs filesystems only. It requires `ffprobe` and
+`ffmpeg` on `PATH`. Use a trusted `PATH`: DPN runs both tools by name. Neither
+subprocess has a timeout, so a hung tool can hold the job and its locks. The
+Docker image installs both tools. The DPN process does not require root or
+`CAP_SYS_ADMIN`. Leave both options unset for the existing replacement policy.
+
+Before conversion, DPN locks the source inode and its directory against other
+guarded DPN jobs. It also creates a rollback before checking whether an input
+is already compatible, so a skipped job can leave a rollback. It copies the
+original into a unique file in the rollback directory, verifies its SHA-256
+hash, and syncs the copy and directory. It preserves the owner, group, mode,
+access time, and modification time on both the copy and the output. It also
+copies and verifies the ACLs and extended attributes that are visible to the
+service account. If DPN cannot read, set, or verify visible metadata, the job
+fails before replacement. DPN records this metadata and the original change time
+in a synced JSON file.
+
+Linux can hide privileged attributes such as `trusted.*` from the service
+account. DPN cannot assure that those hidden attributes are preserved. It also
+cannot preserve inode change time (`ctime`) or creation time (`birthtime`).
+
+DPN rejects existing staging or output files. Before promotion, it compares the
+container metadata, streams, and chapters. It then fully decodes every video and
+audio stream with single-threaded FFmpeg and rejects decoder errors. Finally,
+it checks the original's identity and hash again. Source tags must be preserved
+except for encoder identifiers and the Matroska `DURATION` tag, which DPN
+checks as timing instead. DPN retains the rollback and metadata files after
+success and logs the rollback path. A `.partial` file is not a verified rollback.
+DPN may leave one after a failed copy. For Matroska streams without a duration
+field, DPN uses a valid `DURATION` tag only when the start time is near zero. It
+rejects missing or ambiguous timing. Comparisons allow 100 milliseconds for
+muxing precision.
+
+The guard rejects ambiguous streams, bitmap subtitles, attachments, attached
+pictures, unavailable or ambiguous timing, and unsupported stream types. It also
+rejects language checking, retagging, language audits, and OCR sidecar writes
+when these options are enabled. Some otherwise valid jobs will therefore be
+held for manual review. FFmpeg can only detect errors that its decoders report;
+a successful decode does not prove that the output matches the original. Text
+subtitle content is not decoded or compared semantically. Bitmap subtitles are
+held rather than treated as equivalent to OCR text.
+
+The locks are advisory and do not stop other programs. An external writer can
+still change a path after the final checks. If a filesystem error occurs after
+promotion, DPN may report an error even though the output was already promoted;
+use the retained rollback to recover. Do not enable the guard while other programs
+are writing the same files. Validate the intended filesystem and permissions
+before enabling it in production.
+
 ### Dry run
 
 `--dry-run` (or `dry_run = true` in the config file) prints the plan for each
