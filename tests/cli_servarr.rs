@@ -507,6 +507,27 @@ fn radarr_upgrade_download_converts_and_removes_library_source(
 }
 
 #[test]
+fn strict_guard_rejects_untrusted_rollback_path_before_conversion(
+) -> Result<(), Box<dyn std::error::Error>> {
+    common::ensure_ffmpeg_present();
+    let tmp = TempDir::new()?;
+    let (input, _) = common::gen_problem_input(&tmp);
+    let original = fs::read(&input)?;
+    let output = tmp.path().join("input.fixed.mp4");
+    let result = radarr_upgrade_command(&tmp, &input)
+        .arg("--servarr-strict-preservation")
+        .arg("--servarr-rollback-dir")
+        .arg(tmp.path().join("outside-allowed-root"))
+        .output()?;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("rollback directory"));
+    assert_eq!(fs::read(&input)?, original);
+    assert!(!output.exists());
+    assert!(!append_suffix(&input, ".direct-play-nice.bak").exists());
+    Ok(())
+}
+
+#[test]
 fn radarr_upgrade_invalid_input_preserves_source() -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
     let input = tmp.path().join("input.mkv");

@@ -247,6 +247,14 @@ pub(crate) struct Args {
     )]
     pub(crate) servarr_output_suffix: String,
 
+    /// Trusted pre-existing rollback directory outside library discovery (Linux only).
+    #[arg(long = "servarr-rollback-dir", value_name = "DIR")]
+    pub(crate) servarr_rollback_dir: Option<PathBuf>,
+
+    /// Verify tracks and fully decode video/audio before a Servarr replacement (Linux only).
+    #[arg(long = "servarr-strict-preservation", default_value_t = false)]
+    pub(crate) servarr_strict_preservation: bool,
+
     /// Run a periodic Sonarr language audit instead of handling a single Arr download event.
     #[arg(
         long = "servarr-language-audit",
