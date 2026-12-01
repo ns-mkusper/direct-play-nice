@@ -109,12 +109,22 @@ Before conversion, DPN locks the source inode and its directory against other
 guarded DPN jobs. It also creates a rollback before checking whether an input
 is already compatible, so a skipped job can leave a rollback. It copies the
 original into a unique file in the rollback directory, verifies its SHA-256
-hash, and syncs the copy and directory. It preserves the owner, group, mode,
-access time, and modification time on both the copy and the output. It also
-copies and verifies the ACLs and extended attributes that are visible to the
-service account. If DPN cannot read, set, or verify visible metadata, the job
-fails before replacement. DPN records this metadata and the original change time
-in a synced JSON file.
+hash, and syncs the copy and directory. It preserves the group, mode, access
+time, and modification time on both the copy and the output. It also copies and
+verifies the ACLs and extended attributes visible to the service account. It
+preserves the owner when possible. If changing to the original owner is denied,
+DPN may retain the service UID only when all three mode permission classes are
+equal, no special mode bits or visible non-user xattrs are present, and the
+original group can be preserved. The copy and output must have the same verified
+UID. Otherwise the job fails. The manifest records the original and rollback UID
+and the expected output UID.
+
+Equal mode classes preserve ordinary mode-bit read, write, and execute access,
+not ownership privileges: the new owner can change permissions and attributes.
+Hidden attributes, external access policies, ownership-based applications, and
+quota accounting can also behave differently. Review these consequences before
+using this fallback. DPN records the metadata and original change time in a
+synced JSON file.
 
 Linux can hide privileged attributes such as `trusted.*` from the service
 account. DPN cannot assure that those hidden attributes are preserved. It also

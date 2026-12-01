@@ -525,6 +525,7 @@ pub(crate) struct Guard {
     hash: [u8; 32],
     inventory: Value,
     metadata: FileMetadata,
+    rollback_uid: u32,
 }
 
 impl Guard {
@@ -620,9 +621,12 @@ impl Guard {
         {
             bail!("original changed or rollback hash mismatch");
         }
-        source_metadata
+        let rollback_uid = source_metadata
             .apply(&backup)
             .context("preserving rollback metadata")?;
+        if rollback_uid != metadata.uid() {
+            log::warn!("Retained rollback uses service UID {rollback_uid} instead of source UID {}; equal mode classes preserve ordinary mode-bit access, not ownership privileges.", metadata.uid());
+        }
         backup.sync_all().context("syncing rollback metadata")?;
         let meta_fd = unsafe {
             libc::openat(
@@ -644,6 +648,7 @@ impl Guard {
                 source_id.dev,
                 source_id.ino,
                 source_id.size,
+                rollback_uid,
             ),
         )?;
         meta.sync_all()
@@ -676,6 +681,7 @@ impl Guard {
             hash: source_hash,
             inventory,
             metadata: source_metadata,
+            rollback_uid,
         })
     }
 
@@ -707,9 +713,13 @@ impl Guard {
         {
             bail!("candidate changed during verification");
         }
-        self.metadata
+        let candidate_uid = self
+            .metadata
             .apply(&candidate)
             .context("preserving candidate filesystem metadata")?;
+        if candidate_uid != self.rollback_uid {
+            bail!("candidate owner differs from verified rollback owner");
+        }
         let candidate_id = identity(&candidate.metadata()?);
         candidate.sync_all().context("syncing candidate")?;
         let source_dir = &self.source_dir;
@@ -1206,10 +1216,9 @@ mod tests {
             .find_map(|line| line.strip_prefix("CapEff:"))
             .unwrap()
             .trim();
-        assert_eq!(
-            u64::from_str_radix(capabilities, 16).unwrap() & (1 << 21),
-            0
-        );
+        let cap_eff = u64::from_str_radix(capabilities, 16).unwrap();
+        assert_eq!(cap_eff & (1 << 21), 0, "CAP_SYS_ADMIN");
+        assert_eq!(cap_eff & 1, 0, "CAP_CHOWN");
         let root = PathBuf::from(root);
         let plan = child_plan(&root);
         let rollback = root.join("rollback");
@@ -1445,12 +1454,88 @@ mod tests {
                 crate::staging::path_for(&foreign_plan.final_output_path, "tmp");
             foreign_plan.temp_output_cstring =
                 CString::new(foreign_plan.temp_output_path.as_os_str().as_bytes()).unwrap();
+            let foreign_metadata = fs::metadata(&foreign_input).unwrap();
+            assert_ne!(foreign_metadata.uid(), unsafe { libc::geteuid() });
+            assert_eq!(foreign_metadata.gid(), unsafe { libc::getegid() });
+            assert_eq!(foreign_metadata.mode() & 0o7777, 0o644);
             let error = Guard::start_under(&foreign_plan, &rollback, &root)
                 .err()
                 .expect("unpreservable ownership must fail closed");
             assert!(format!("{error:#}").contains("preserving owner and group"));
             assert_eq!(fs::read(foreign_input).unwrap(), bytes);
             assert!(!foreign_plan.final_output_path.exists());
+        }
+
+        let input = root.join("library").join("foreign-equal.mp4");
+        if input.exists() {
+            let mut plan = child_plan(&root);
+            plan.input_cstring = CString::new(input.as_os_str().as_bytes()).unwrap();
+            plan.input_path = input.clone();
+            plan.final_output_path = root.join("library").join("foreign-equal-output.mp4");
+            plan.temp_output_path = crate::staging::path_for(&plan.final_output_path, "tmp");
+            plan.temp_output_cstring =
+                CString::new(plan.temp_output_path.as_os_str().as_bytes()).unwrap();
+            let source = File::open(&input).unwrap();
+            let source_hash = digest(&mut File::open(&input).unwrap()).unwrap();
+            let original = source.metadata().unwrap();
+            assert_ne!(original.uid(), unsafe { libc::geteuid() });
+            assert_eq!(original.gid(), unsafe { libc::getegid() });
+            assert_eq!(original.mode() & 0o7777, 0o666);
+            let guard = Guard::start_under(&plan, &rollback, &root).unwrap();
+            let retained = fs::read_dir(&rollback)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|path| {
+                    path.extension().is_some_and(|ext| ext == "rollback")
+                        && fs::metadata(path).unwrap().mode() & 0o7777 == 0o666
+                })
+                .unwrap();
+            let manifest = fs::read_dir(&rollback)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .map(|path| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap())
+                .find(|value| value["original_uid"] == original.uid())
+                .unwrap();
+            assert_eq!(manifest["rollback_uid"], unsafe { libc::geteuid() });
+            assert_eq!(manifest["expected_output_uid"], unsafe { libc::geteuid() });
+            fs::copy(&input, &plan.temp_output_path).unwrap();
+            guard.finish(&plan).unwrap();
+            assert!(!input.exists());
+            for path in [&retained, &plan.final_output_path] {
+                let file = File::open(path).unwrap();
+                let actual = file.metadata().unwrap();
+                assert_eq!(
+                    (actual.uid(), actual.gid(), actual.mode() & 0o7777),
+                    (unsafe { libc::geteuid() }, original.gid(), 0o666)
+                );
+                assert_eq!(
+                    (
+                        actual.atime(),
+                        actual.atime_nsec(),
+                        actual.mtime(),
+                        actual.mtime_nsec()
+                    ),
+                    (
+                        original.atime(),
+                        original.atime_nsec(),
+                        original.mtime(),
+                        original.mtime_nsec()
+                    )
+                );
+                let mut value = [0u8; 32];
+                let name = CString::new("user.dpn_foreign").unwrap();
+                let n = unsafe {
+                    libc::fgetxattr(
+                        file.as_raw_fd(),
+                        name.as_ptr(),
+                        value.as_mut_ptr().cast(),
+                        value.len(),
+                    )
+                };
+                assert_eq!(&value[..n as usize], b"foreign-xattr");
+                assert_eq!(digest(&mut File::open(path).unwrap()).unwrap(), source_hash);
+            }
         }
     }
 
@@ -1471,6 +1556,30 @@ mod tests {
                 root.path().join("library").join("foreign.mp4"),
             )
             .unwrap();
+            let foreign = root.path().join("library").join("foreign.mp4");
+            let foreign = CString::new(foreign.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::chown(foreign.as_ptr(), 12345, 65534) }, 0);
+            assert_eq!(unsafe { libc::chmod(foreign.as_ptr(), 0o644) }, 0);
+            let foreign_equal = root.path().join("library").join("foreign-equal.mp4");
+            fs::copy(&plan.input_path, &foreign_equal).unwrap();
+            let file = File::open(&foreign_equal).unwrap();
+            let name = CString::new("user.dpn_foreign").unwrap();
+            let value = b"foreign-xattr";
+            assert_eq!(
+                unsafe {
+                    libc::fsetxattr(
+                        file.as_raw_fd(),
+                        name.as_ptr(),
+                        value.as_ptr().cast(),
+                        value.len(),
+                        0,
+                    )
+                },
+                0
+            );
+            let path = CString::new(foreign_equal.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::chown(path.as_ptr(), 12345, 65534) }, 0);
+            assert_eq!(unsafe { libc::fchmod(file.as_raw_fd(), 0o666) }, 0);
             let source = File::open(&plan.input_path).unwrap();
             let hidden_name = CString::new("trusted.dpn_hidden").unwrap();
             let hidden_value = b"hidden";
