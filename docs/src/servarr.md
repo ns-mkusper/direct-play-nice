@@ -132,6 +132,11 @@ field, DPN uses a valid `DURATION` tag only when the start time is near zero. It
 rejects missing or ambiguous timing. Comparisons allow 100 milliseconds for
 muxing precision.
 
+A failed verification may leave a staging file and block a later run. DPN does
+not automatically remove it: pathname-based creation cannot prove ownership
+against a competing writer. Stop competing writers and inspect the named path
+before removing anything manually.
+
 The guard rejects ambiguous streams, bitmap subtitles, attachments, attached
 pictures, unavailable or ambiguous timing, and unsupported stream types. It also
 rejects language checking, retagging, language audits, and OCR sidecar writes

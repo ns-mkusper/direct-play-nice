@@ -56,8 +56,9 @@ pub(crate) fn run(mut args: Args, matches_snapshot: ArgMatches) -> Result<()> {
         );
     }
     if args.servarr_strict_preservation {
-        #[cfg(not(target_os = "linux"))]
-        bail!("strict Servarr preservation is supported only on Linux");
+        if cfg!(not(target_os = "linux")) {
+            bail!("strict Servarr preservation is supported only on Linux");
+        }
         if args.servarr_language_audit
             || args.servarr_language_check
             || args.servarr_untagged_audio_language.is_some()
