@@ -748,6 +748,8 @@ fn run_conversion(
         resize_backend: args.resize_backend,
         skip_codec_check: args.skip_codec_check,
         subtitle_failure_policy: args.subtitle_failure_policy,
+        should_ocr,
+        ocr_stream_filter: &ocr_stream_filter,
         audio_decode_error_limits: AudioDecodeErrorLimits {
             policy: args.audio_decode_error_policy,
             max_packets: args.audio_decode_error_max_packets,

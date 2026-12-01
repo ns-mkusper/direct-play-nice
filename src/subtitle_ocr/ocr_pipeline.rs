@@ -152,10 +152,22 @@ pub(super) fn ocr_single_stream(
     request: &OcrStreamRequest<'_>,
     engine: &mut dyn SubtitleConverter,
 ) -> Result<Vec<SubtitleCue>> {
-    let mut outcome = ocr_single_stream_once(request, engine)?;
+    ocr_single_stream_with(
+        request,
+        |request| ocr_single_stream_once(request, engine),
+        normalize_bitmap_subtitle_stream_for_ocr,
+    )
+}
+
+fn ocr_single_stream_with(
+    request: &OcrStreamRequest<'_>,
+    mut decode: impl FnMut(&OcrStreamRequest<'_>) -> Result<OcrDecodeOutcome>,
+    normalize: impl FnOnce(&OcrStreamRequest<'_>) -> Result<Option<PathBuf>>,
+) -> Result<Vec<SubtitleCue>> {
+    let outcome = decode(request)?;
 
     if should_retry_bitmap_ocr_with_external_remux(&outcome) {
-        match normalize_bitmap_subtitle_stream_for_ocr(request) {
+        match normalize(request) {
             Ok(Some(normalized_path)) => {
                 let normalized_input = normalized_path.to_string_lossy().into_owned();
                 let retry_request = OcrStreamRequest {
@@ -167,7 +179,7 @@ pub(super) fn ocr_single_stream(
                     video_dimensions: request.video_dimensions,
                     ocr_engine: request.ocr_engine,
                 };
-                let retry = ocr_single_stream_once(&retry_request, engine)?;
+                let retry = decode(&retry_request)?;
                 if !retry.cues.is_empty() {
                     info!(
                         "OCR subtitle stream {} recovered after ffmpeg subtitle remux fallback ({} cues)",
@@ -183,7 +195,6 @@ pub(super) fn ocr_single_stream(
                     retry.decoded_rect_count,
                     retry.decoded_image_rect_count
                 );
-                outcome = retry;
             }
             Ok(None) => {}
             Err(err) => {
@@ -195,6 +206,7 @@ pub(super) fn ocr_single_stream(
         }
     }
 
+    // An empty retry cannot disprove the original packet evidence.
     if outcome.cues.is_empty()
         && outcome.subtitle_packet_count > 0
         && is_image_based_subtitle(outcome.stream_codec_id)
@@ -2486,6 +2498,80 @@ mod tests {
             end_ms,
             text: text.to_owned(),
         }
+    }
+
+    fn bitmap_outcome(packets: usize, cues: Vec<SubtitleCue>) -> OcrDecodeOutcome {
+        OcrDecodeOutcome {
+            cues,
+            stream_codec_id: ffi::AV_CODEC_ID_HDMV_PGS_SUBTITLE,
+            subtitle_packet_count: packets,
+            decoded_subtitle_count: 0,
+            decoded_rect_count: 0,
+            decoded_image_rect_count: 0,
+        }
+    }
+
+    fn run_mock_bitmap_retry(retry: OcrDecodeOutcome) -> Result<Vec<SubtitleCue>> {
+        let request = OcrStreamRequest {
+            input_path: "original.mkv",
+            stream_index: 5,
+            language: "eng",
+            work_dir: Path::new("."),
+            ocr_format: OcrFormat::Srt,
+            video_dimensions: Some((160, 120)),
+            ocr_engine: OcrEngine::External,
+        };
+        let mut outcomes = [bitmap_outcome(12, Vec::new()), retry].into_iter();
+        let mut indexes = Vec::new();
+        let result = ocr_single_stream_with(
+            &request,
+            |request| {
+                indexes.push(request.stream_index);
+                Ok(outcomes.next().expect("unexpected decode"))
+            },
+            |request| {
+                assert_eq!(request.stream_index, 5);
+                Ok(Some(PathBuf::from("normalized.mks")))
+            },
+        );
+        assert_eq!(indexes, [5, 0]);
+        assert!(outcomes.next().is_none());
+        result
+    }
+
+    #[test]
+    fn bitmap_empty_retry_keeps_original_packet_evidence() {
+        for retry_packets in [0, 4] {
+            let err = run_mock_bitmap_retry(bitmap_outcome(retry_packets, Vec::new()))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("stream 5"), "{err}");
+            assert!(err.contains("reading 12 subtitle packet(s)"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bitmap_retry_with_cues_recovers_and_truly_empty_stream_remains_empty() {
+        let recovered =
+            run_mock_bitmap_retry(bitmap_outcome(1, vec![cue(0, 1000, "recovered")])).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].text, "recovered");
+        let request = OcrStreamRequest {
+            input_path: "empty.mkv",
+            stream_index: 5,
+            language: "eng",
+            work_dir: Path::new("."),
+            ocr_format: OcrFormat::Srt,
+            video_dimensions: None,
+            ocr_engine: OcrEngine::External,
+        };
+        let empty = ocr_single_stream_with(
+            &request,
+            |_| Ok(bitmap_outcome(0, Vec::new())),
+            |_| panic!("empty input must not be retried"),
+        )
+        .unwrap();
+        assert!(empty.is_empty());
     }
 
     fn subtitle(pts_ms: Option<i64>, start_offset: u32, end_offset: u32) -> ffi::AVSubtitle {

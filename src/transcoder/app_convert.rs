@@ -25,6 +25,8 @@ pub(crate) struct ConversionParams<'a> {
     pub(crate) resize_backend: ResizeBackend,
     pub(crate) skip_codec_check: bool,
     pub(crate) subtitle_failure_policy: SubtitleFailurePolicy,
+    pub(crate) should_ocr: bool,
+    pub(crate) ocr_stream_filter: &'a subtitle_ocr::OcrStreamFilter,
     pub(crate) audio_decode_error_limits: AudioDecodeErrorLimits,
     pub(crate) hw_accel: HwAccel,
 }
@@ -39,6 +41,23 @@ impl ConversionParams<'_> {
             resize_backend,
             ..self
         }
+    }
+}
+
+fn handle_subtitle_decoder_failure(
+    policy: SubtitleFailurePolicy,
+    stream_index: i32,
+    codec: &str,
+    reason: &str,
+) -> Result<()> {
+    match policy {
+        SubtitleFailurePolicy::SkipStream => {
+            warn!("Skipping subtitle stream {stream_index} (codec {codec}): {reason}.");
+            Ok(())
+        }
+        SubtitleFailurePolicy::Fail => bail!(
+            "Subtitle stream {stream_index} (codec {codec}): {reason}; failing due to --subtitle-failure-policy=fail"
+        ),
     }
 }
 
@@ -64,6 +83,8 @@ pub(crate) fn convert_video_file(
         resize_backend,
         skip_codec_check,
         subtitle_failure_policy,
+        should_ocr,
+        ocr_stream_filter,
         audio_decode_error_limits,
         hw_accel,
     } = params;
@@ -132,6 +153,12 @@ pub(crate) fn convert_video_file(
     )?;
     let mut _video_streams_seen = 0usize;
     let mut video_streams_added = 0usize;
+    let skipped_ocr_streams =
+        if !should_ocr && subtitle_failure_policy == SubtitleFailurePolicy::Fail {
+            ocr_stream_filter.skipped(&subtitle_ocr::subtitle_stream_facts(&input_format_context))
+        } else {
+            Default::default()
+        };
 
     for stream in input_format_context.streams() {
         let input_codec_type = stream.codecpar().codec_type;
@@ -142,6 +169,38 @@ pub(crate) fn convert_video_file(
         let input_stream_codecpar = stream.codecpar();
         let input_codec_id = input_stream_codecpar.codec_id;
         let input_codec_name = codec_name(input_codec_id);
+        if input_codec_type == ffi::AVMEDIA_TYPE_SUBTITLE {
+            if matches!(sub_mode, SubMode::Skip) {
+                info!(
+                    "Skipping subtitle stream {} due to --sub-mode=skip",
+                    stream.index
+                );
+                continue;
+            }
+            if is_image_based_subtitle(input_codec_id) {
+                if !should_ocr {
+                    if subtitle_failure_policy == SubtitleFailurePolicy::Fail
+                        && !skipped_ocr_streams.contains_key(&stream.index)
+                    {
+                        bail!(
+                            "Selected bitmap subtitle stream {} (codec {}) cannot be preserved: no OCR side pass is configured; failing due to --subtitle-failure-policy=fail",
+                            stream.index,
+                            input_codec_name
+                        );
+                    }
+                    warn!(
+                        "Dropping bitmap subtitle stream {} (codec {}): no OCR side pass is configured.",
+                        stream.index, input_codec_name
+                    );
+                } else {
+                    info!(
+                        "Deferring bitmap subtitle stream {} (codec {}) to OCR side pass.",
+                        stream.index, input_codec_name
+                    );
+                }
+                continue;
+            }
+        }
         // Disable hardware decode per codec after the first hard failure to
         // avoid repeated slow failures on every stream with that codec.
         let prefer_hw_decode = allow_cuda_hw_decode
@@ -151,10 +210,12 @@ pub(crate) fn convert_video_file(
         let mut decoder = match find_decoder_with_fallback(input_codec_id, prefer_hw_decode) {
             Some(dec) => dec,
             None if input_codec_type == ffi::AVMEDIA_TYPE_SUBTITLE => {
-                warn!(
-                    "Skipping subtitle stream {} (codec {}): decoder not available.",
-                    stream.index, input_codec_name
-                );
+                handle_subtitle_decoder_failure(
+                    subtitle_failure_policy,
+                    stream.index,
+                    &input_codec_name,
+                    "decoder not available",
+                )?;
                 continue;
             }
             None => {
@@ -267,10 +328,12 @@ pub(crate) fn convert_video_file(
                 );
             }
             if input_codec_type == ffi::AVMEDIA_TYPE_SUBTITLE {
-                warn!(
-                    "Skipping subtitle stream {} (codec {}): failed to open decoder ({}).",
-                    stream.index, input_codec_name, err
-                );
+                handle_subtitle_decoder_failure(
+                    subtitle_failure_policy,
+                    stream.index,
+                    &input_codec_name,
+                    &format!("failed to open decoder ({err})"),
+                )?;
                 continue;
             } else {
                 return Err(anyhow!(
@@ -315,24 +378,6 @@ pub(crate) fn convert_video_file(
                     );
                 }
                 UnsupportedVideoPolicy::Convert => { /* continue */ }
-            }
-        }
-
-        if decode_context.codec_type == ffi::AVMEDIA_TYPE_SUBTITLE {
-            if matches!(sub_mode, SubMode::Skip) {
-                info!(
-                    "Skipping subtitle stream {} due to --sub-mode=skip",
-                    stream.index
-                );
-                continue;
-            }
-            if is_image_based_subtitle(decode_context.codec_id) {
-                info!(
-                    "Deferring bitmap subtitle stream {} (codec {}) to OCR side pass.",
-                    stream.index,
-                    codec_name(decode_context.codec_id)
-                );
-                continue;
             }
         }
 
