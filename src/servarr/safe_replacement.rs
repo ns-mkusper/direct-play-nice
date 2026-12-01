@@ -5,10 +5,10 @@ use fs2::FileExt;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -95,6 +95,26 @@ fn check_filesystem(file: &File) -> Result<()> {
         bail!("unsupported filesystem for guarded replacement (type {magic:#x})");
     }
     Ok(())
+}
+
+fn rename_noreplace(from_dir: RawFd, from: &CStr, to_dir: RawFd, to: &CStr) -> std::io::Result<()> {
+    // musl does not necessarily provide the renameat2 libc symbol. Use the
+    // Linux syscall directly and fail rather than falling back to an overwrite.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            from_dir as libc::c_long,
+            from.as_ptr(),
+            to_dir as libc::c_long,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE as libc::c_long,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 fn absent(path: &Path) -> Result<()> {
@@ -628,32 +648,20 @@ impl Guard {
         )?;
         meta.sync_all()
             .context("syncing rollback metadata manifest")?;
-        if unsafe {
-            libc::renameat2(
-                backup_dir_fd.as_raw_fd(),
-                meta_partial.as_ptr(),
-                backup_dir_fd.as_raw_fd(),
-                meta_name.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        } != 0
-        {
-            return Err(std::io::Error::last_os_error())
-                .context("publishing rollback metadata without overwrite");
-        }
-        if unsafe {
-            libc::renameat2(
-                backup_dir_fd.as_raw_fd(),
-                name.as_ptr(),
-                backup_dir_fd.as_raw_fd(),
-                verified_name.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        } != 0
-        {
-            return Err(std::io::Error::last_os_error())
-                .context("publishing verified rollback without overwrite");
-        }
+        rename_noreplace(
+            backup_dir_fd.as_raw_fd(),
+            &meta_partial,
+            backup_dir_fd.as_raw_fd(),
+            &meta_name,
+        )
+        .context("publishing rollback metadata without overwrite")?;
+        rename_noreplace(
+            backup_dir_fd.as_raw_fd(),
+            &name,
+            backup_dir_fd.as_raw_fd(),
+            &verified_name,
+        )
+        .context("publishing verified rollback without overwrite")?;
         backup_dir_fd
             .sync_all()
             .context("syncing rollback directory")?;
@@ -671,7 +679,16 @@ impl Guard {
         })
     }
 
-    pub(crate) fn finish(mut self, plan: &ReplacePlan) -> Result<PathBuf> {
+    pub(crate) fn finish(self, plan: &ReplacePlan) -> Result<PathBuf> {
+        self.finish_inner(plan).with_context(|| {
+            format!(
+                "strict replacement failed; staging file {:?} may remain; stop competing writers and inspect it manually before removal",
+                plan.temp_output_path
+            )
+        })
+    }
+
+    fn finish_inner(mut self, plan: &ReplacePlan) -> Result<PathBuf> {
         let mut candidate = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
@@ -721,19 +738,8 @@ impl Guard {
         } else {
             let from = CString::new(plan.temp_output_path.as_os_str().as_bytes())?;
             let to = CString::new(plan.final_output_path.as_os_str().as_bytes())?;
-            if unsafe {
-                libc::renameat2(
-                    libc::AT_FDCWD,
-                    from.as_ptr(),
-                    libc::AT_FDCWD,
-                    to.as_ptr(),
-                    libc::RENAME_NOREPLACE,
-                )
-            } != 0
-            {
-                return Err(std::io::Error::last_os_error())
-                    .context("promoting guarded replacement without overwrite");
-            }
+            rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)
+                .context("promoting guarded replacement without overwrite")?;
             source_dir
                 .sync_all()
                 .context("syncing promoted replacement")?;
@@ -828,6 +834,33 @@ mod tests {
     }
 
     #[test]
+    fn rename_noreplace_preserves_existing_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = File::open(root.path()).unwrap();
+        let from = CString::new("source").unwrap();
+        let to = CString::new("destination").unwrap();
+        fs::write(root.path().join("source"), b"source bytes").unwrap();
+        fs::write(root.path().join("destination"), b"destination bytes").unwrap();
+        let error = rename_noreplace(dir.as_raw_fd(), &from, dir.as_raw_fd(), &to).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EEXIST));
+        assert_eq!(
+            fs::read(root.path().join("source")).unwrap(),
+            b"source bytes"
+        );
+        assert_eq!(
+            fs::read(root.path().join("destination")).unwrap(),
+            b"destination bytes"
+        );
+        let absent = CString::new("absent").unwrap();
+        rename_noreplace(dir.as_raw_fd(), &from, dir.as_raw_fd(), &absent).unwrap();
+        assert!(!root.path().join("source").exists());
+        assert_eq!(
+            fs::read(root.path().join("absent")).unwrap(),
+            b"source bytes"
+        );
+    }
+
+    #[test]
     fn inventory_rejects_track_loss_duplicates_and_changed_dispositions() {
         let source = inventory();
         assert!(compare_inventory(&source, &source).is_ok());
@@ -916,8 +949,19 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-        assert!(guard.finish(&plan).is_err());
+        let candidate = fs::read(&plan.temp_output_path).unwrap();
+        let error = guard.finish(&plan).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains(&plan.temp_output_path.display().to_string()));
+        assert!(message.contains("inspect it manually"));
+        assert_eq!(fs::read(&plan.temp_output_path).unwrap(), candidate);
         assert_eq!(fs::read(&plan.input_path).unwrap(), original);
+        let retained = fs::read_dir(&rollback)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "rollback"))
+            .unwrap();
+        assert_eq!(fs::read(retained).unwrap(), original);
         assert!(!plan.final_output_path.exists());
         fs::remove_file(&plan.temp_output_path).unwrap();
         let guard = Guard::start_under(&plan, &rollback, root.path()).unwrap();
@@ -931,6 +975,27 @@ mod tests {
         assert!(!plan.final_output_path.exists());
         assert!(plan.input_path.exists());
         assert_eq!(fs::read_dir(&rollback).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn unowned_staging_file_is_not_removed_on_verification_failure() {
+        let Some((root, plan, rollback)) = fixture() else {
+            return;
+        };
+        let original = fs::read(&plan.input_path).unwrap();
+        let guard = Guard::start_under(&plan, &rollback, root.path()).unwrap();
+        fs::copy(&plan.input_path, &plan.temp_output_path).unwrap();
+        let raced = root.path().join("raced");
+        fs::write(&raced, b"another writer's file").unwrap();
+        fs::rename(&raced, &plan.temp_output_path).unwrap();
+        let error = guard.finish(&plan).unwrap_err();
+        assert!(format!("{error:#}").contains("inspect it manually"));
+        assert_eq!(
+            fs::read(&plan.temp_output_path).unwrap(),
+            b"another writer's file"
+        );
+        assert_eq!(fs::read(&plan.input_path).unwrap(), original);
+        assert!(!plan.final_output_path.exists());
     }
 
     #[test]

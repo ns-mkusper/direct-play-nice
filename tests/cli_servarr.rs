@@ -520,7 +520,16 @@ fn strict_guard_rejects_untrusted_rollback_path_before_conversion(
         .arg(tmp.path().join("outside-allowed-root"))
         .output()?;
     assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("rollback directory"));
+    let expected = if cfg!(target_os = "linux") {
+        "rollback directory"
+    } else {
+        "strict Servarr preservation is supported only on Linux"
+    };
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains(expected),
+        "expected {expected:?}; stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
     assert_eq!(fs::read(&input)?, original);
     assert!(!output.exists());
     assert!(!append_suffix(&input, ".direct-play-nice.bak").exists());
