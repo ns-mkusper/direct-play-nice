@@ -116,6 +116,24 @@ fn internal_inspection_uses_linked_ffmpeg_without_path() {
     assert!(output.status.success());
     let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(response["Ok"]["streams"].as_array().unwrap().len(), 2);
+    let output = inspect("payloads", &input);
+    assert!(output.status.success());
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(response["Ok"]["audio_subtitle"][0].is_null());
+    assert_eq!(
+        response["Ok"]["audio_subtitle"][1]["sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert!(
+        response["Ok"]["audio_subtitle"][1]["count"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(response["Ok"]["video_timing"][0]["count"].as_u64().unwrap() > 0);
     let output = inspect("decode", &input);
     assert!(output.status.success());
     let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
