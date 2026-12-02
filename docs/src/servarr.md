@@ -99,11 +99,14 @@ You can also pass `--servarr-strict-preservation` and
 `--servarr-rollback-dir DIR`. Create the directory first and ensure that it is
 outside every Plex and Servarr library root. The guard does not discover library
 roots. It requires a path below `/mnt/data4`, with no symlink components, and
-accepts local ext4, XFS, and Btrfs filesystems only. It requires `ffprobe` and
-`ffmpeg` on `PATH`. Use a trusted `PATH`: DPN runs both tools by name. Neither
-subprocess has a timeout, so a hung tool can hold the job and its locks. The
-Docker image installs both tools. The DPN process does not require root or
-`CAP_SYS_ADMIN`. Leave both options unset for the existing replacement policy.
+accepts local ext4, XFS, and Btrfs filesystems only. The guard uses DPN's linked
+FFmpeg libraries for inventory and decoding; it does not run `ffmpeg` or
+`ffprobe`. DPN must be able to start its own executable for each inspection;
+otherwise it holds the job. A hung decoder can still hold the job and its locks.
+Other features, such as the bitmap OCR remux fallback, may invoke an external
+`ffmpeg`.
+The DPN process does not require root or `CAP_SYS_ADMIN`. Leave both options
+unset for the existing replacement policy.
 
 Before conversion, DPN locks the source inode and its directory against other
 guarded DPN jobs. It also creates a rollback before checking whether an input
@@ -132,10 +135,24 @@ cannot preserve inode change time (`ctime`) or creation time (`birthtime`).
 
 DPN rejects existing staging or output files. Before promotion, it compares the
 container metadata, streams, and chapters. It then fully decodes every video and
-audio stream with single-threaded FFmpeg and rejects decoder errors. Finally,
+audio stream with single-threaded linked FFmpeg decoders and rejects decoder
+errors, corrupt frames, and error-level FFmpeg messages. Each inspection runs
+in a separate DPN process, so unrelated FFmpeg errors in the main process do
+not affect it. DPN compares display matrices and supported
+mastering-display and content-light metadata exactly. It holds unknown or
+invalid stream side data rather than ignoring it. For MOV and MP4, it also
+holds the job when FFmpeg reports duplicate or unsupported HDR boxes. This
+warning-based check requires libavformat 62.3.100 or 62.12.102; other versions
+are held. FFmpeg may discard metadata without a recognized warning, so this
+check does not prove that all malformed metadata is detected. Finally,
 it checks the original's identity and hash again. Source tags must be preserved
 except for encoder identifiers and the Matroska `DURATION` tag, which DPN
-checks as timing instead. DPN retains the rollback and metadata files after
+checks as timing instead. For an audio track in the same stream position in a
+recognized MP4 brand, a missing `title` can match an identical, nonempty `name`
+value. The `handler_name`, including its absence, must be unchanged; all other
+source tags must still match. Conflicting output `title` and `name` values are
+rejected. This check does not establish how Plex will display a track name. DPN
+retains the rollback and metadata files after
 success and logs the rollback path. A `.partial` file is not a verified rollback.
 DPN may leave one after a failed copy. For Matroska streams without a duration
 field, DPN uses a valid `DURATION` tag only when the start time is near zero. It
