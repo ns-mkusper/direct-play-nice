@@ -1343,15 +1343,25 @@ mod tests {
             temp_output_cstring: CString::new(temp.to_str().unwrap()).unwrap(),
             input_path: input.clone(),
             final_output_path: final_path.clone(),
-            temp_output_path: temp,
+            temp_output_path: temp.clone(),
             backup_path: library.join("episode.direct-play-nice.bak.mkv"),
         };
         let mut args = Args::parse_from(["direct_play_nice", "--hw-accel", "none"]);
         args.servarr_strict_preservation = true;
         args.servarr_rollback_dir = Some(rollback.clone());
-        run_conversion(&args, Some(plan), &None, Some(&root)).expect("guarded real conversion");
-        assert!(!input.exists());
-        assert!(final_path.is_file());
+        let error = run_conversion(&args, Some(plan), &None, Some(&root))
+            .expect_err("unverified conversion must be held");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("audio/subtitle packet content")
+                || message.contains("video packet presentation timing changed")
+                || message.contains("video packet presentation timing is unavailable or ambiguous")
+                || message.contains("unsupported or corrupt video packet timing metadata"),
+            "{message}"
+        );
+        assert_eq!(fs::read(&input).unwrap(), original);
+        assert!(!final_path.exists());
+        assert!(temp.is_file());
         let retained = fs::read_dir(&rollback)
             .unwrap()
             .map(|entry| entry.unwrap().path())

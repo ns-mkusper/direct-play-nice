@@ -138,7 +138,13 @@ container metadata, streams, and chapters. It then fully decodes every video and
 audio stream with single-threaded linked FFmpeg decoders and rejects decoder
 errors, corrupt frames, and error-level FFmpeg messages. Each inspection runs
 in a separate DPN process, so unrelated FFmpeg errors in the main process do
-not affect it. DPN compares display matrices and supported
+not affect it. For each audio and subtitle stream, DPN compares a SHA-256
+fingerprint of the codec configuration, time base, ordered packet bytes,
+timestamps, durations, flags, and supported packet side data. Stream positions
+must also match. Audio re-encoding and repacketization normally cause a hold,
+even if the result might sound or look the same. Missing presentation timestamps
+and unknown packet side data also hold the job.
+DPN compares display matrices and supported
 mastering-display and content-light metadata exactly. It holds unknown or
 invalid stream side data rather than ignoring it. For MOV and MP4, it also
 holds the job when FFmpeg reports duplicate or unsupported HDR boxes. This
@@ -156,8 +162,17 @@ retains the rollback and metadata files after
 success and logs the rollback path. A `.partial` file is not a verified rollback.
 DPN may leave one after a failed copy. For Matroska streams without a duration
 field, DPN uses a valid `DURATION` tag only when the start time is near zero. It
-rejects missing or ambiguous timing. Comparisons allow 100 milliseconds for
-muxing precision.
+rejects missing or ambiguous timing. Container-level comparisons allow 100
+milliseconds for muxing precision. Each video stream's reported start time must
+match exactly. DPN also compares a SHA-256 fingerprint of every demuxed video
+packet's presentation timestamp, duration and flags, in packet order. It disables
+FFmpeg's generic timestamp fill-in and packet parsing for this scan, then
+normalizes the reported times to exact fractions. Missing or repeated timestamps,
+nonpositive durations, discarded packets, and packet side data hold the job.
+DPN holds a file with more than 2,000,000 video packets across all streams to
+bound memory use. Demuxers may still derive timestamps; matching packet timing
+does not prove that decoded frames stay in sync throughout the file. Audio and
+subtitle packet timing must also match exactly.
 
 A failed verification may leave a staging file and block a later run. DPN does
 not automatically remove it: pathname-based creation cannot prove ownership

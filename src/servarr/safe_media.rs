@@ -7,6 +7,8 @@ use rsmpeg::avutil::AVDictionary;
 use rsmpeg::error::RsmpegError;
 use rsmpeg::ffi;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -91,18 +93,29 @@ fn checked<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 }
 
 fn open(path: &Path) -> Result<AVFormatContextInput> {
+    open_with_packet_timing(path, false)
+}
+
+fn open_with_packet_timing(path: &Path, raw_timing: bool) -> Result<AVFormatContextInput> {
     let path = CString::new(path.as_os_str().as_bytes()).context("media path contains NUL")?;
-    let mut options = Some(AVDictionary::new(
-        cstr::cstr!("protocol_whitelist"),
-        cstr::cstr!("file"),
-        0,
-    ));
+    let mut options = AVDictionary::new(cstr::cstr!("protocol_whitelist"), cstr::cstr!("file"), 0);
+    if raw_timing {
+        options = options.set(cstr::cstr!("fflags"), cstr::cstr!("+nofillin+noparse"), 0);
+    }
+    let mut options = Some(options);
     let input = AVFormatContextInput::builder()
         .url(&path)
         .options(&mut options)
         .open()?;
     if options.is_some() {
-        bail!("FFmpeg did not accept the local-file protocol restriction");
+        bail!("FFmpeg did not accept the local-file protocol restriction or packet timing flags");
+    }
+    if raw_timing {
+        let flags = unsafe { (*input.as_ptr()).flags };
+        let required = (ffi::AVFMT_FLAG_NOFILLIN | ffi::AVFMT_FLAG_NOPARSE) as i32;
+        if flags & required != required || flags & ffi::AVFMT_FLAG_GENPTS as i32 != 0 {
+            bail!("FFmpeg did not preserve raw packet timing flags");
+        }
     }
     Ok(input)
 }
@@ -394,6 +407,15 @@ fn probe_in_process(path: &Path) -> Result<Value> {
                     }
                 }
             }
+            if cp.codec_type == ffi::AVMEDIA_TYPE_VIDEO && raw.start_time != ffi::AV_NOPTS_VALUE {
+                if raw.time_base.num <= 0 || raw.time_base.den <= 0 {
+                    bail!("invalid video start time base");
+                }
+                item.insert(
+                    "start_time_exact".into(),
+                    json!([raw.start_time, raw.time_base.num, raw.time_base.den]),
+                );
+            }
             insert_time(&mut item, "start_time", raw.start_time, raw.time_base)?;
             insert_time(&mut item, "duration", raw.duration, raw.time_base)?;
             if let Some(tags) = unsafe { tags(raw.metadata)? } {
@@ -421,6 +443,277 @@ fn probe_in_process(path: &Path) -> Result<Value> {
         }
         Ok(json!({"format": format, "streams": streams, "chapters": chapters}))
     })
+}
+
+struct VideoTiming {
+    hash: Sha256,
+    base: ffi::AVRational,
+    seen: HashSet<i64>,
+    minimum: Option<i64>,
+}
+
+const MAX_VIDEO_PACKETS: usize = 2_000_000;
+
+fn normalized_time(ticks: i64, base: ffi::AVRational) -> Result<(i128, i128)> {
+    if ticks == ffi::AV_NOPTS_VALUE || base.num <= 0 || base.den <= 0 {
+        bail!("invalid video packet timestamp or time base");
+    }
+    let numerator = i128::from(ticks) * i128::from(base.num);
+    let denominator = i128::from(base.den);
+    let (mut a, mut b) = (numerator.abs(), denominator);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    Ok((numerator / a, denominator / a))
+}
+
+impl VideoTiming {
+    fn new(base: ffi::AVRational) -> Result<Self> {
+        normalized_time(0, base)?;
+        let mut hash = Sha256::new();
+        hash.update(b"DPN video packet timing v1\0");
+        Ok(Self {
+            hash,
+            base,
+            seen: HashSet::new(),
+            minimum: None,
+        })
+    }
+
+    fn add(&mut self, pts: i64, duration: i64, flags: i32, side_data_elems: i32) -> Result<()> {
+        if pts == ffi::AV_NOPTS_VALUE || duration <= 0 {
+            bail!("video packet presentation timing is unavailable or ambiguous");
+        }
+        if flags & (ffi::AV_PKT_FLAG_CORRUPT | ffi::AV_PKT_FLAG_DISCARD) as i32 != 0
+            || side_data_elems != 0
+        {
+            bail!("unsupported or corrupt video packet timing metadata");
+        }
+        if self.seen.len() >= MAX_VIDEO_PACKETS {
+            bail!("video packet count exceeds strict timing limit");
+        }
+        if self.seen.contains(&pts) {
+            bail!("duplicate video packet presentation timestamp is ambiguous");
+        }
+        self.seen
+            .try_reserve(1)
+            .context("allocating video timestamp set")?;
+        self.seen.insert(pts);
+        self.minimum = Some(self.minimum.map_or(pts, |value| value.min(pts)));
+        self.hash.update(flags.to_le_bytes());
+        for (num, den) in [
+            normalized_time(pts, self.base)?,
+            normalized_time(duration, self.base)?,
+        ] {
+            self.hash.update(num.to_le_bytes());
+            self.hash.update(den.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Value> {
+        let minimum = self
+            .minimum
+            .context("video stream has no comparable packets")?;
+        let (num, den) = normalized_time(minimum, self.base)?;
+        Ok(
+            json!({"count": self.seen.len(), "sha256": format!("{:x}", self.hash.finalize()),
+            "minimum_pts": [num.to_string(), den.to_string()]}),
+        )
+    }
+}
+
+struct PayloadHash {
+    hash: Sha256,
+    count: u64,
+    is_audio: bool,
+}
+
+fn hash_bytes(hash: &mut Sha256, data: *const u8, size: usize) -> Result<()> {
+    if size > isize::MAX as usize || (size != 0 && data.is_null()) {
+        bail!("invalid audio/subtitle payload buffer");
+    }
+    hash.update((size as u64).to_le_bytes());
+    if size != 0 {
+        hash.update(unsafe { std::slice::from_raw_parts(data, size) });
+    }
+    Ok(())
+}
+
+fn hash_packet_side_data(
+    hash: &mut Sha256,
+    side_data: *const ffi::AVPacketSideData,
+    side_data_elems: i32,
+    is_audio: bool,
+) -> Result<()> {
+    let count = usize::try_from(side_data_elems).context("invalid packet side-data count")?;
+    if count > 1 || (count != 0 && side_data.is_null()) {
+        bail!("unsupported audio/subtitle packet side data");
+    }
+    hash.update((count as u64).to_le_bytes());
+    if count == 1 {
+        let side = unsafe { &*side_data };
+        if !is_audio || side.type_ != ffi::AV_PKT_DATA_SKIP_SAMPLES || side.size != 10 {
+            bail!("unsupported audio/subtitle packet side data");
+        }
+        hash.update((side.type_ as i64).to_le_bytes());
+        hash_bytes(hash, side.data, side.size)?;
+    }
+    Ok(())
+}
+
+fn payloads_in_process(path: &Path) -> Result<Value> {
+    checked(|| {
+        let mut input = open_with_packet_timing(path, true)?;
+        let mut hashes = Vec::new();
+        let mut video_timings = Vec::new();
+        for stream in input.streams() {
+            let stream_raw = unsafe { &*stream.as_ptr() };
+            let cp = stream.codecpar();
+            let cp = unsafe { &*cp.as_ptr() };
+            if cp.codec_type == ffi::AVMEDIA_TYPE_VIDEO {
+                video_timings.push(Some(VideoTiming::new(stream.time_base)?));
+                hashes.push(None);
+                continue;
+            }
+            video_timings.push(None);
+            if cp.codec_type != ffi::AVMEDIA_TYPE_AUDIO
+                && cp.codec_type != ffi::AVMEDIA_TYPE_SUBTITLE
+            {
+                hashes.push(None);
+                continue;
+            }
+            let base = stream.time_base;
+            if base.num <= 0 || base.den <= 0 {
+                bail!("invalid audio/subtitle packet time base");
+            }
+            let mut hash = Sha256::new();
+            hash.update(b"DPN audio/subtitle packets v1\0");
+            for value in [
+                cp.codec_type as i64,
+                cp.codec_id as i64,
+                cp.codec_tag as i64,
+                cp.format as i64,
+                cp.bit_rate,
+                cp.bits_per_coded_sample as i64,
+                cp.bits_per_raw_sample as i64,
+                cp.profile as i64,
+                cp.level as i64,
+                cp.width as i64,
+                cp.height as i64,
+                cp.sample_aspect_ratio.num as i64,
+                cp.sample_aspect_ratio.den as i64,
+                cp.framerate.num as i64,
+                cp.framerate.den as i64,
+                cp.field_order as i64,
+                cp.color_range as i64,
+                cp.color_primaries as i64,
+                cp.color_trc as i64,
+                cp.color_space as i64,
+                cp.chroma_location as i64,
+                cp.video_delay as i64,
+                cp.sample_rate as i64,
+                cp.block_align as i64,
+                cp.frame_size as i64,
+                cp.initial_padding as i64,
+                cp.trailing_padding as i64,
+                cp.seek_preroll as i64,
+                cp.ch_layout.order as i64,
+                cp.ch_layout.nb_channels as i64,
+                base.num as i64,
+                base.den as i64,
+                stream_raw.start_time,
+                stream_raw.duration,
+                stream_raw.nb_frames,
+            ] {
+                hash.update(value.to_le_bytes());
+            }
+            if cp.codec_type == ffi::AVMEDIA_TYPE_AUDIO {
+                let mut layout = [0 as libc::c_char; 256];
+                let size = unsafe {
+                    ffi::av_channel_layout_describe(
+                        &cp.ch_layout,
+                        layout.as_mut_ptr(),
+                        layout.len(),
+                    )
+                };
+                if size < 0 || size as usize >= layout.len() {
+                    bail!("invalid audio channel layout");
+                }
+                hash_bytes(&mut hash, layout.as_ptr().cast(), size as usize)?;
+            }
+            let extra_size =
+                usize::try_from(cp.extradata_size).context("invalid codec extradata size")?;
+            hash_bytes(&mut hash, cp.extradata, extra_size)?;
+            hashes.push(Some(PayloadHash {
+                hash,
+                count: 0,
+                is_audio: cp.codec_type == ffi::AVMEDIA_TYPE_AUDIO,
+            }));
+        }
+        let mut video_packet_count = 0usize;
+        while let Some(packet) = input.read_packet()? {
+            let index =
+                usize::try_from(packet.stream_index).context("invalid packet stream index")?;
+            if let Some(video) = video_timings
+                .get_mut(index)
+                .context("packet references unknown stream")?
+            {
+                if packet.size <= 0 || packet.data.is_null() {
+                    bail!("empty video packet cannot establish presentation timing");
+                }
+                if video_packet_count >= MAX_VIDEO_PACKETS {
+                    bail!("total video packet count exceeds strict timing limit");
+                }
+                video_packet_count += 1;
+                video.add(packet.pts, packet.duration, packet.flags, packet.side_data_elems)?;
+                continue;
+            }
+            let Some(hash) = hashes
+                .get_mut(index)
+                .context("packet references unknown stream")?
+            else {
+                continue;
+            };
+            if packet.pts == ffi::AV_NOPTS_VALUE || packet.duration < 0 {
+                bail!("audio/subtitle packet timing is unavailable for stream {index}: pts {}, duration {}", packet.pts, packet.duration);
+            }
+            if packet.flags & ffi::AV_PKT_FLAG_CORRUPT as i32 != 0 {
+                bail!("corrupt audio/subtitle packet");
+            }
+            let size =
+                usize::try_from(packet.size).context("invalid audio/subtitle packet size")?;
+            if size == 0 {
+                bail!("empty audio/subtitle packet");
+            }
+            for value in [packet.pts, packet.dts, packet.duration, packet.flags as i64,
+                packet.time_base.num as i64, packet.time_base.den as i64] {
+                hash.hash.update(value.to_le_bytes());
+            }
+            hash_bytes(&mut hash.hash, packet.data, size)?;
+            hash_packet_side_data(&mut hash.hash, packet.side_data, packet.side_data_elems, hash.is_audio)?;
+            hash.count = hash.count.checked_add(1).context("packet count overflow")?;
+        }
+        let mut result = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            if let Some(hash) = hash {
+                if hash.count == 0 {
+                    bail!("audio/subtitle stream has no comparable packets");
+                }
+                result.push(
+                    json!({"count": hash.count, "sha256": format!("{:x}", hash.hash.finalize())}),
+                );
+            } else {
+                result.push(Value::Null);
+            }
+        }
+        let mut videos = Vec::with_capacity(video_timings.len());
+        for video in video_timings {
+            videos.push(match video { Some(video) => video.finish()?, None => Value::Null });
+        }
+        Ok(json!({"audio_subtitle": result, "video_timing": videos}))
+    })
+    .context("inspecting audio/subtitle payloads and video packet timing")
 }
 
 struct Decoder {
@@ -540,6 +833,7 @@ const TEST_MARKER: &str = "DPN_INSPECTION_RESULT=";
 fn inspect_in_process(operation: &str, path: &Path) -> Result<Value> {
     match operation {
         "probe" => probe_in_process(path),
+        "payloads" => payloads_in_process(path),
         "decode" => {
             decode_in_process(path)?;
             Ok(Value::Null)
@@ -607,6 +901,18 @@ pub(super) fn probe(path: &Path) -> Result<Value> {
     inspect("probe", path)
 }
 
+pub(super) fn media_payloads(path: &Path) -> Result<Value> {
+    inspect("payloads", path)
+}
+
+#[cfg(test)]
+pub(super) fn audio_subtitle_payloads(path: &Path) -> Result<Value> {
+    Ok(media_payloads(path)?
+        .get("audio_subtitle")
+        .context("missing audio/subtitle payloads")?
+        .clone())
+}
+
 pub(super) fn decode_video_and_audio(path: &Path) -> Result<()> {
     if inspect("decode", path)? != Value::Null {
         bail!("invalid decode response");
@@ -644,6 +950,76 @@ mod tests {
             data.write_bytes(0, size);
         }
         data
+    }
+
+    #[test]
+    fn video_packet_times_are_normalized_complete_and_fail_closed() {
+        let ms = ffi::AVRational { num: 1, den: 1000 };
+        let clock = ffi::AVRational { num: 1, den: 90000 };
+        assert_eq!(normalized_time(0, ms).unwrap(), (0, 1));
+        assert_eq!(normalized_time(-500, ms).unwrap(), (-1, 2));
+        assert!(normalized_time(ffi::AV_NOPTS_VALUE, ms).is_err());
+        assert!(VideoTiming::new(ffi::AVRational { num: 0, den: 1 }).is_err());
+        assert!(VideoTiming::new(ms).unwrap().finish().is_err());
+        let mut first = VideoTiming::new(ms).unwrap();
+        first.add(6000, 100, 0, 0).unwrap();
+        first.add(6200, 100, 0, 0).unwrap();
+        let first = first.finish().unwrap();
+        assert_eq!(first["minimum_pts"], json!(["6", "1"]));
+        let mut equivalent = VideoTiming::new(clock).unwrap();
+        equivalent.add(540000, 9000, 0, 0).unwrap();
+        equivalent.add(558000, 9000, 0, 0).unwrap();
+        assert_eq!(first, equivalent.finish().unwrap());
+        let mut later_shifted = VideoTiming::new(ms).unwrap();
+        later_shifted.add(6000, 100, 0, 0).unwrap();
+        later_shifted.add(6300, 100, 0, 0).unwrap();
+        let later_shifted = later_shifted.finish().unwrap();
+        assert_eq!(first["minimum_pts"], later_shifted["minimum_pts"]);
+        assert_ne!(first["sha256"], later_shifted["sha256"]);
+        let mut different_flags = VideoTiming::new(ms).unwrap();
+        different_flags
+            .add(6000, 100, ffi::AV_PKT_FLAG_KEY as i32, 0)
+            .unwrap();
+        different_flags.add(6200, 100, 0, 0).unwrap();
+        assert_ne!(first["sha256"], different_flags.finish().unwrap()["sha256"]);
+        let mut invalid = VideoTiming::new(ms).unwrap();
+        assert!(invalid.add(ffi::AV_NOPTS_VALUE, 100, 0, 0).is_err());
+        assert!(invalid.add(100, 0, 0, 0).is_err());
+        assert!(invalid
+            .add(100, 100, ffi::AV_PKT_FLAG_CORRUPT as i32, 0)
+            .is_err());
+        assert!(invalid
+            .add(100, 100, ffi::AV_PKT_FLAG_DISCARD as i32, 0)
+            .is_err());
+        assert!(invalid.add(100, 100, 0, 1).is_err());
+        assert!(invalid.add(100, 100, 0, -1).is_err());
+        invalid.add(100, 100, 0, 0).unwrap();
+        assert!(invalid.add(100, 100, 0, 0).is_err());
+    }
+
+    #[test]
+    fn packet_side_data_is_exact_and_unknown_types_are_held() {
+        let mut bytes = [0u8; 10];
+        let mut side = ffi::AVPacketSideData {
+            data: bytes.as_mut_ptr(),
+            size: bytes.len(),
+            type_: ffi::AV_PKT_DATA_SKIP_SAMPLES,
+        };
+        let mut first = Sha256::new();
+        hash_packet_side_data(&mut first, &side, 1, true).unwrap();
+        let mut changed = [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        side.data = changed.as_mut_ptr();
+        let mut second = Sha256::new();
+        hash_packet_side_data(&mut second, &side, 1, true).unwrap();
+        assert_ne!(first.finalize(), second.finalize());
+        assert!(hash_packet_side_data(&mut Sha256::new(), &side, 1, false).is_err());
+        assert!(hash_packet_side_data(&mut Sha256::new(), &side, 2, true).is_err());
+        assert!(hash_packet_side_data(&mut Sha256::new(), std::ptr::null(), 1, true).is_err());
+        side.size = 9;
+        assert!(hash_packet_side_data(&mut Sha256::new(), &side, 1, true).is_err());
+        side.size = 10;
+        side.type_ = ffi::AV_PKT_DATA_STEREO3D;
+        assert!(hash_packet_side_data(&mut Sha256::new(), &side, 1, true).is_err());
     }
 
     #[test]
