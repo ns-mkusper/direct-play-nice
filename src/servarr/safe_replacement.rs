@@ -12,7 +12,8 @@ use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+#[cfg(test)]
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::safe_metadata::FileMetadata;
@@ -125,83 +126,10 @@ fn absent(path: &Path) -> Result<()> {
     }
 }
 
-fn probe(path: &Path) -> Result<Value> {
-    let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_streams",
-            "-show_chapters",
-            "-show_format",
-            "-of",
-            "json",
-        ])
-        .arg(path)
-        .output()
-        .context("running ffprobe for strict preservation")?;
-    if !output.status.success() || !output.stderr.is_empty() {
-        bail!("ffprobe could not reliably inspect {:?}", path);
-    }
-    serde_json::from_slice(&output.stdout).context("parsing ffprobe inventory")
-}
-
-fn decode_video_and_audio(path: &Path) -> Result<()> {
-    let mut child = Command::new("ffmpeg")
-        .args([
-            "-nostdin",
-            "-hide_banner",
-            "-v",
-            "error",
-            "-xerror",
-            "-threads",
-            "1",
-            "-filter_threads",
-            "1",
-            "-filter_complex_threads",
-            "1",
-            "-err_detect",
-            "explode",
-            "-i",
-        ])
-        .arg(path)
-        .args([
-            "-map",
-            "0:v?",
-            "-map",
-            "0:a?",
-            "-threads",
-            "1",
-            "-abort_on",
-            "empty_output_stream",
-            "-f",
-            "null",
-            "-",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("running ffmpeg for strict video/audio decode")?;
-    let Some(mut stderr) = child.stderr.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        bail!("capturing ffmpeg decode errors failed");
-    };
-    let error_bytes = match std::io::copy(&mut stderr, &mut std::io::sink()) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error).context("reading ffmpeg decode errors");
-        }
-    };
-    let status = child.wait().context("waiting for ffmpeg decode")?;
-    // Some decoders report errors but still return a successful process status.
-    if !status.success() || error_bytes != 0 {
-        bail!("strict full video/audio decode failed for {:?} (status {status}, {error_bytes} bytes of error output)", path);
-    }
-    Ok(())
-}
+#[path = "safe_media.rs"]
+mod media;
+pub(crate) use media::run_internal as run_internal_media_inspection;
+use media::{decode_video_and_audio, probe};
 
 fn tag<'a>(stream: &'a Value, key: &str) -> Option<&'a str> {
     stream
@@ -212,7 +140,7 @@ fn tag<'a>(stream: &'a Value, key: &str) -> Option<&'a str> {
         .and_then(|(_, v)| v.as_str())
 }
 
-fn stream_key(stream: &Value) -> Result<String> {
+fn stream_key(stream: &Value, mp4_candidate: bool, allow_audio_name: bool) -> Result<String> {
     let kind = stream
         .get("codec_type")
         .and_then(Value::as_str)
@@ -264,15 +192,23 @@ fn stream_key(stream: &Value) -> Result<String> {
         }
         _ => bail!("unsupported {kind} stream in strict mode"),
     }
+    let title = tag(stream, "title");
+    let name = tag(stream, "name");
+    if mp4_candidate && kind == "audio" {
+        if let (Some(title), Some(name)) = (title, name) {
+            if title != name {
+                bail!("conflicting MP4 audio title and name");
+            }
+        }
+    }
+    let title = if allow_audio_name && kind == "audio" {
+        title.or_else(|| name.filter(|name| !name.is_empty()))
+    } else {
+        title
+    };
     Ok(format!(
         "{:?}",
-        (
-            kind,
-            tag(stream, "language"),
-            tag(stream, "title"),
-            disposition,
-            channels
-        )
+        (kind, tag(stream, "language"), title, disposition, channels)
     ))
 }
 
@@ -407,7 +343,36 @@ fn compare_format(source: &Value, candidate: &Value) -> Result<()> {
 
 fn compare_inventory(source: &Value, candidate: &Value) -> Result<()> {
     compare_format(source, candidate)?;
-    let streams = |value: &Value| -> Result<Vec<(String, Value)>> {
+    let candidate_format = candidate
+        .get("format")
+        .context("missing candidate format")?;
+    let mp4_candidate = candidate_format
+        .get("format_name")
+        .and_then(Value::as_str)
+        .is_some_and(|names| names.split(',').any(|name| name == "mp4"));
+    // The demuxer also identifies QuickTime as "mov,mp4,...". Only use the
+    // title/name equivalence for known MP4 brands, not arbitrary MOV files.
+    let allow_audio_name = mp4_candidate
+        && matches!(
+            tag(candidate_format, "major_brand"),
+            Some(
+                "isom"
+                    | "iso2"
+                    | "iso3"
+                    | "iso4"
+                    | "iso5"
+                    | "iso6"
+                    | "mp41"
+                    | "mp42"
+                    | "avc1"
+                    | "M4A "
+                    | "M4V "
+            )
+        );
+    let streams = |value: &Value,
+                   is_candidate: bool,
+                   source_keys: Option<&BTreeSet<String>>|
+     -> Result<Vec<(String, usize, Value)>> {
         let streams = value
             .get("streams")
             .and_then(Value::as_array)
@@ -425,12 +390,31 @@ fn compare_inventory(source: &Value, candidate: &Value) -> Result<()> {
         }
         let mut keys = BTreeSet::new();
         let mut result = Vec::new();
-        for stream in streams {
-            let key = stream_key(stream)?;
+        for (index, stream) in streams.iter().enumerate() {
+            let ordinary_key = stream_key(stream, is_candidate && mp4_candidate, false)?;
+            let alias_key = stream_key(
+                stream,
+                is_candidate && mp4_candidate,
+                is_candidate && allow_audio_name,
+            )?;
+            let key = if let Some(source_keys) = source_keys {
+                let ordinary_matches = source_keys.contains(&ordinary_key);
+                let alias_matches = source_keys.contains(&alias_key);
+                if ordinary_key != alias_key && ordinary_matches && alias_matches {
+                    bail!("ambiguous MP4 audio name mapping");
+                }
+                if alias_matches {
+                    alias_key
+                } else {
+                    ordinary_key
+                }
+            } else {
+                ordinary_key
+            };
             if !keys.insert(key.clone()) {
                 bail!("ambiguous duplicate streams in strict mode");
             }
-            result.push((key, stream.clone()));
+            result.push((key, index, stream.clone()));
         }
         result.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(result)
@@ -444,12 +428,16 @@ fn compare_inventory(source: &Value, candidate: &Value) -> Result<()> {
     };
     let source_matroska = is_matroska(source);
     let output_matroska = is_matroska(candidate);
-    let source_streams = streams(source)?;
-    let output_streams = streams(candidate)?;
+    let source_streams = streams(source, false, None)?;
+    let source_keys = source_streams
+        .iter()
+        .map(|(key, _, _)| key.clone())
+        .collect();
+    let output_streams = streams(candidate, true, Some(&source_keys))?;
     if source_streams.len() != output_streams.len() {
         bail!("media stream count changed");
     }
-    for ((source_key, source_stream), (output_key, output_stream)) in
+    for ((source_key, source_index, source_stream), (output_key, output_index, output_stream)) in
         source_streams.iter().zip(&output_streams)
     {
         if source_key != output_key {
@@ -457,10 +445,25 @@ fn compare_inventory(source: &Value, candidate: &Value) -> Result<()> {
         }
         let expected_tags = normalized_tags(source_stream.get("tags"), true)?;
         let actual_tags = normalized_tags(output_stream.get("tags"), true)?;
+        let title_alias = allow_audio_name
+            && output_stream.get("codec_type").and_then(Value::as_str) == Some("audio")
+            && !actual_tags.contains_key("title")
+            && expected_tags
+                .get("title")
+                .is_some_and(|title| !title.is_empty() && actual_tags.get("name") == Some(title));
+        if title_alias && source_index != output_index {
+            bail!("MP4 audio title/name equivalence requires the same stream position");
+        }
+        if title_alias && expected_tags.get("handler_name") != actual_tags.get("handler_name") {
+            bail!("MP4 audio title/name equivalence requires unchanged handler metadata");
+        }
         for (key, value) in expected_tags {
-            if actual_tags.get(&key) != Some(&value) {
+            if actual_tags.get(&key) != Some(&value) && !(key == "title" && title_alias) {
                 bail!("media stream metadata {key:?} was not preserved");
             }
+        }
+        if source_stream.get("side_data_list") != output_stream.get("side_data_list") {
+            bail!("media stream side data was not preserved exactly");
         }
         for field in [
             "sample_aspect_ratio",
@@ -470,7 +473,6 @@ fn compare_inventory(source: &Value, candidate: &Value) -> Result<()> {
             "color_primaries",
             "chroma_location",
             "field_order",
-            "side_data_list",
         ] {
             if let Some(expected) = source_stream.get(field) {
                 let unspecified = expected.is_null()
@@ -517,9 +519,49 @@ fn compare_inventory(source: &Value, candidate: &Value) -> Result<()> {
     Ok(())
 }
 
+// A forked child can inherit this open file description until exec. Explicitly
+// release its flock when guard work ends, rather than relying on the last close.
+struct LockedFile(File);
+
+impl LockedFile {
+    fn try_exclusive(file: File) -> std::io::Result<Self> {
+        FileExt::try_lock_exclusive(&file)?;
+        Ok(Self(file))
+    }
+}
+
+impl std::ops::Deref for LockedFile {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for LockedFile {
+    fn deref_mut(&mut self) -> &mut File {
+        &mut self.0
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        loop {
+            match FileExt::unlock(&self.0) {
+                Ok(()) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    log::error!("Failed to release guarded file lock: {error}");
+                    break;
+                }
+            }
+        }
+    }
+}
+
 pub(crate) struct Guard {
-    source: File,
-    source_dir: File,
+    source: LockedFile,
+    source_dir: LockedFile,
     source_path: PathBuf,
     identity: Identity,
     hash: [u8; 32],
@@ -562,12 +604,13 @@ impl Guard {
         if plan.final_output_path.parent() != Some(input_parent) {
             bail!("guard requires source and output to share a directory");
         }
-        let mut source = OpenOptions::new()
+        let source = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&plan.input_path)
             .context("opening guarded source")?;
-        FileExt::try_lock_exclusive(&source).context("guarded source is locked by another job")?;
+        let mut source =
+            LockedFile::try_exclusive(source).context("guarded source is locked by another job")?;
         check_filesystem(&source)?;
         let metadata = source.metadata()?;
         if !metadata.is_file() {
@@ -577,7 +620,7 @@ impl Guard {
         if identity(&fs::symlink_metadata(&plan.input_path)?) != source_id {
             bail!("guarded source changed while acquiring lock");
         }
-        FileExt::try_lock_exclusive(&source_dir)
+        let source_dir = LockedFile::try_exclusive(source_dir)
             .context("guarded source directory is locked by another job")?;
         absent(&plan.temp_output_path)?;
         absent(&crate::staging::path_for(&plan.final_output_path, "conv").with_extension("mp4"))?;
@@ -610,7 +653,7 @@ impl Guard {
             return Err(std::io::Error::last_os_error()).context("creating retained rollback copy");
         }
         let mut backup = unsafe { File::from_raw_fd(fd) };
-        std::io::copy(&mut source, &mut backup).context("copying original to rollback")?;
+        std::io::copy(&mut *source, &mut backup).context("copying original to rollback")?;
         backup.flush()?;
         backup.sync_all().context("syncing rollback data")?;
         let backup_hash = digest(&mut backup)?;
@@ -922,6 +965,309 @@ mod tests {
     }
 
     #[test]
+    fn mp4_audio_name_matches_exact_title_only_with_other_metadata_intact() {
+        let mut source = inventory();
+        source["streams"][1]["tags"]["handler_name"] = "Main handler".into();
+        source["streams"][1]["tags"]["comment"] = "descriptive comment".into();
+        source["streams"][1]["tags"]["title"] = "Muzyka żółć".into();
+        let mut candidate = source.clone();
+        candidate["format"]["format_name"] = "mov,mp4,m4a,3gp,3g2,mj2".into();
+        candidate["format"]["tags"]["major_brand"] = "isom".into();
+        candidate["streams"][1]["tags"]
+            .as_object_mut()
+            .unwrap()
+            .remove("title");
+        candidate["streams"][1]["tags"]["name"] = "Muzyka żółć".into();
+        assert!(compare_inventory(&source, &candidate).is_ok());
+        // An existing name without a title must still match itself normally.
+        assert!(compare_inventory(&candidate, &candidate).is_ok());
+        // A name that could match both an untitled and a titled source is ambiguous.
+        let mut ambiguous = candidate.clone();
+        let mut titled = ambiguous["streams"][1].clone();
+        titled["tags"]["title"] = "Muzyka żółć".into();
+        ambiguous["streams"].as_array_mut().unwrap().push(titled);
+        ambiguous["format"]["nb_streams"] = 4.into();
+        let error = compare_inventory(&ambiguous, &ambiguous).unwrap_err();
+        assert!(format!("{error:#}").contains("ambiguous MP4 audio name mapping"));
+        // Similar tracks cannot exchange their titles and still be called the same track.
+        let mut two_sources = source.clone();
+        let mut second_audio = two_sources["streams"][1].clone();
+        second_audio["tags"]["title"] = "Commentary".into();
+        two_sources["streams"]
+            .as_array_mut()
+            .unwrap()
+            .push(second_audio);
+        two_sources["format"]["nb_streams"] = 4.into();
+        let mut swapped = two_sources.clone();
+        swapped["format"]["format_name"] = "mov,mp4,m4a,3gp,3g2,mj2".into();
+        swapped["format"]["tags"]["major_brand"] = "isom".into();
+        swapped["streams"][1]["tags"]
+            .as_object_mut()
+            .unwrap()
+            .remove("title");
+        swapped["streams"][1]["tags"]["name"] = "Commentary".into();
+        swapped["streams"][3]["tags"]
+            .as_object_mut()
+            .unwrap()
+            .remove("title");
+        swapped["streams"][3]["tags"]["name"] = "Muzyka żółć".into();
+        let error = compare_inventory(&two_sources, &swapped).unwrap_err();
+        assert!(format!("{error:#}").contains("same stream position"));
+        let mut both_equal = candidate.clone();
+        both_equal["streams"][1]["tags"]["title"] = "Muzyka żółć".into();
+        assert!(compare_inventory(&source, &both_equal).is_ok());
+        let mut absent_handler_source = source.clone();
+        absent_handler_source["streams"][1]["tags"]
+            .as_object_mut()
+            .unwrap()
+            .remove("handler_name");
+        assert!(compare_inventory(&absent_handler_source, &candidate).is_err());
+        let mut absent_handler_candidate = candidate.clone();
+        absent_handler_candidate["streams"][1]["tags"]
+            .as_object_mut()
+            .unwrap()
+            .remove("handler_name");
+        assert!(compare_inventory(&absent_handler_source, &absent_handler_candidate).is_ok());
+        let mut source_with_other_name = source.clone();
+        source_with_other_name["streams"][1]["tags"]["name"] = "Original independent name".into();
+        assert!(compare_inventory(&source_with_other_name, &candidate).is_err());
+        let mut empty_source = source.clone();
+        empty_source["streams"][1]["tags"]["title"] = "".into();
+        let mut empty_candidate = candidate.clone();
+        empty_candidate["streams"][1]["tags"]["name"] = "".into();
+        assert!(compare_inventory(&empty_source, &empty_candidate).is_err());
+        let mut changed = candidate.clone();
+        changed["streams"][1]["tags"]["name"] = "Muzyka ZOLC".into();
+        assert!(compare_inventory(&source, &changed).is_err());
+        let mut changed = candidate.clone();
+        changed["streams"][1]["tags"]
+            .as_object_mut()
+            .unwrap()
+            .remove("name");
+        assert!(compare_inventory(&source, &changed).is_err());
+        let mut changed = candidate.clone();
+        changed["streams"][1]["tags"]["title"] = "Muzyka żółć".into();
+        changed["streams"][1]["tags"]["name"] = "Different".into();
+        assert!(compare_inventory(&source, &changed).is_err());
+        let mut changed = candidate.clone();
+        changed["streams"][1]["tags"]["handler_name"] = "Other handler".into();
+        assert!(compare_inventory(&source, &changed).is_err());
+        let mut changed = candidate.clone();
+        changed["streams"][1]["tags"]
+            .as_object_mut()
+            .unwrap()
+            .remove("handler_name");
+        assert!(compare_inventory(&source, &changed).is_err());
+        let mut changed = candidate.clone();
+        changed["streams"][1]["tags"]["comment"] = "different comment".into();
+        assert!(compare_inventory(&source, &changed).is_err());
+        let mut changed = candidate.clone();
+        changed["streams"][1]["tags"]["name"] = "Muzyka z\u{307}o\u{301}łc\u{301}".into();
+        assert!(compare_inventory(&source, &changed).is_err());
+        let mut changed = candidate.clone();
+        changed["format"]["tags"]["major_brand"] = "qt  ".into();
+        assert!(compare_inventory(&source, &changed).is_err());
+        let mut changed = candidate.clone();
+        changed["format"]["tags"]
+            .as_object_mut()
+            .unwrap()
+            .remove("major_brand");
+        assert!(compare_inventory(&source, &changed).is_err());
+        let mut changed = candidate.clone();
+        changed["streams"][0]["tags"] = serde_json::json!({"name": "Video title"});
+        let mut video_source = source.clone();
+        video_source["streams"][0]["tags"] = serde_json::json!({"title": "Video title"});
+        assert!(compare_inventory(&video_source, &changed).is_err());
+        let mut changed = candidate.clone();
+        changed["streams"][2]["tags"]
+            .as_object_mut()
+            .unwrap()
+            .remove("title");
+        changed["streams"][2]["tags"]["name"] = "Signs".into();
+        assert!(compare_inventory(&source, &changed).is_err());
+        let mut changed = candidate.clone();
+        changed["streams"][1]["tags"]["TITLE"] = "Muzyka żółć".into();
+        changed["streams"][1]["tags"]["title"] = "Muzyka żółć".into();
+        assert!(compare_inventory(&source, &changed).is_err());
+    }
+
+    #[test]
+    fn track_title_and_handler_are_not_interchangeable() {
+        let mut source = inventory();
+        source["streams"][1]["tags"]["handler_name"] = "Audio handler".into();
+        assert!(compare_inventory(&source, &source).is_ok());
+        let mut name_only = source.clone();
+        name_only["streams"][1]["tags"]["name"] = "Main".into();
+        name_only["streams"][1]["tags"]
+            .as_object_mut()
+            .unwrap()
+            .remove("title");
+        assert!(compare_inventory(&source, &name_only).is_err());
+        let mut different_title = source.clone();
+        different_title["streams"][1]["tags"]["title"] = "Other".into();
+        assert!(compare_inventory(&source, &different_title).is_err());
+        let mut different_handler = source.clone();
+        different_handler["streams"][1]["tags"]["handler_name"] = "Other handler".into();
+        assert!(compare_inventory(&source, &different_handler).is_err());
+    }
+
+    #[test]
+    fn inherited_descriptors_do_not_extend_guard_locks() {
+        struct ForkHolder {
+            pid: libc::pid_t,
+            release: Option<File>,
+        }
+        impl Drop for ForkHolder {
+            fn drop(&mut self) {
+                drop(self.release.take());
+                let mut status = 0;
+                while unsafe { libc::waitpid(self.pid, &mut status, 0) } < 0 {
+                    if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                        break;
+                    }
+                }
+            }
+        }
+        fn pipe() -> (File, File) {
+            let mut fds = [-1; 2];
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+        }
+        fn fork_holder() -> ForkHolder {
+            let (mut ready_read, ready_write) = pipe();
+            let (release_read, release_write) = pipe();
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
+            if pid == 0 {
+                // Only async-signal-safe libc operations are allowed after fork.
+                unsafe {
+                    libc::close(ready_read.as_raw_fd());
+                    libc::close(release_write.as_raw_fd());
+                    let byte = [1u8];
+                    if libc::write(ready_write.as_raw_fd(), byte.as_ptr().cast(), 1) != 1 {
+                        libc::_exit(1);
+                    }
+                    let mut byte = [0u8];
+                    libc::read(release_read.as_raw_fd(), byte.as_mut_ptr().cast(), 1);
+                    libc::_exit(0);
+                }
+            }
+            drop(ready_write);
+            drop(release_read);
+            let holder = ForkHolder {
+                pid,
+                release: Some(release_write),
+            };
+            let mut ready = [0u8];
+            ready_read.read_exact(&mut ready).unwrap();
+            assert_eq!(ready, [1]);
+            holder
+        }
+
+        for mode in ["drop", "failed_finish", "successful_finish"] {
+            let Some((root, mut plan, rollback)) = fixture() else {
+                return;
+            };
+            if mode == "successful_finish" {
+                plan.final_output_path = plan.input_path.clone();
+            }
+            let original = fs::read(&plan.input_path).unwrap();
+            let guard = Guard::start_under(&plan, &rollback, root.path()).unwrap();
+            for fd in [guard.source.as_raw_fd(), guard.source_dir.as_raw_fd()] {
+                assert_ne!(
+                    unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
+                    0
+                );
+            }
+            let source_contender = File::open(&plan.input_path).unwrap();
+            let dir_contender = File::open(plan.input_path.parent().unwrap()).unwrap();
+            assert_eq!(
+                FileExt::try_lock_exclusive(&source_contender)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            assert_eq!(
+                FileExt::try_lock_exclusive(&dir_contender)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            let holder = fork_holder();
+            assert_eq!(
+                FileExt::try_lock_exclusive(&source_contender)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            assert_eq!(
+                FileExt::try_lock_exclusive(&dir_contender)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            match mode {
+                "drop" => drop(guard),
+                "failed_finish" => {
+                    fs::write(&plan.temp_output_path, b"invalid synthetic media").unwrap();
+                    assert!(guard.finish(&plan).is_err());
+                    assert_eq!(fs::read(&plan.input_path).unwrap(), original);
+                }
+                "successful_finish" => {
+                    fs::copy(&plan.input_path, &plan.temp_output_path).unwrap();
+                    guard.finish(&plan).unwrap();
+                    assert_eq!(fs::read(&plan.input_path).unwrap(), original);
+                }
+                _ => unreachable!(),
+            }
+            let mut status = 0;
+            assert_eq!(
+                unsafe { libc::waitpid(holder.pid, &mut status, libc::WNOHANG) },
+                0
+            );
+            FileExt::try_lock_exclusive(&source_contender)
+                .expect("source lock must not survive guard");
+            FileExt::try_lock_exclusive(&dir_contender)
+                .expect("directory lock must not survive guard");
+            FileExt::unlock(&source_contender).unwrap();
+            FileExt::unlock(&dir_contender).unwrap();
+            if mode != "successful_finish" {
+                if mode == "failed_finish" {
+                    fs::remove_file(&plan.temp_output_path).unwrap();
+                }
+                let next = Guard::start_under(&plan, &rollback, root.path())
+                    .expect("a new guard must acquire both locks while the child remains alive");
+                drop(next);
+            }
+            drop(holder);
+        }
+    }
+
+    #[test]
+    fn early_locked_file_drop_releases_lock_with_duplicated_descriptor() {
+        let Some((root, plan, _)) = fixture() else {
+            return;
+        };
+        for path in [
+            plan.input_path.as_path(),
+            root.path().join("library").as_path(),
+        ] {
+            let locked = LockedFile::try_exclusive(File::open(path).unwrap()).unwrap();
+            let duplicate = locked.0.try_clone().unwrap();
+            let contender = File::open(path).unwrap();
+            assert_eq!(
+                FileExt::try_lock_exclusive(&contender).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            drop(locked);
+            FileExt::try_lock_exclusive(&contender)
+                .expect("early error must release inherited lock");
+            FileExt::unlock(&contender).unwrap();
+            drop(duplicate);
+        }
+    }
+
+    #[test]
     fn retained_copy_survives_success_and_matches_original() {
         let Some((root, plan, rollback)) = fixture() else {
             return;
@@ -1186,6 +1532,819 @@ mod tests {
             temp_output_path: temp,
             backup_path: library.join("source.mp4.direct-play-nice.bak"),
         }
+    }
+
+    #[test]
+    fn linked_mp4_muxer_reports_synthetic_track_metadata() {
+        use rsmpeg::avformat::{AVFormatContextInput, AVFormatContextOutput};
+
+        let Some((root, plan, rollback)) = fixture() else {
+            return;
+        };
+        let input = root.path().join("titled.mka");
+        let output = root.path().join("titled.mp4");
+        assert!(Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=400:duration=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=600:duration=1",
+                "-map",
+                "0:a:0",
+                "-map",
+                "1:a:0",
+                "-c:a",
+                "aac",
+                "-metadata:s:a:0",
+                "title=Ścieżka główna",
+                "-metadata:s:a:0",
+                "handler_name=Synthetic Handler",
+                "-metadata:s:a:0",
+                "language=eng",
+                "-metadata:s:a:1",
+                "title=Komentarz żółć",
+                "-metadata:s:a:1",
+                "handler_name=Commentary Handler",
+                "-metadata:s:a:1",
+                "language=deu",
+                "-threads",
+                "1",
+            ])
+            .arg(&input)
+            .status()
+            .unwrap()
+            .success());
+        let path = |path: &Path| CString::new(path.as_os_str().as_bytes()).unwrap();
+        let tags = |input: &AVFormatContextInput, index: usize| -> Vec<(String, String)> {
+            input.streams()[index]
+                .metadata()
+                .as_deref()
+                .map(|dict| {
+                    dict.iter()
+                        .map(|entry| {
+                            (
+                                entry.key().to_string_lossy().to_ascii_lowercase(),
+                                entry.value().to_string_lossy().into_owned(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut source = AVFormatContextInput::open(&path(&input)).unwrap();
+        let before: Vec<_> = (0..2).map(|index| tags(&source, index)).collect();
+        let expected = [
+            ("Ścieżka główna", "Synthetic Handler"),
+            ("Komentarz żółć", "Commentary Handler"),
+        ];
+        for (index, (title, handler)) in expected.iter().enumerate() {
+            assert!(before[index].contains(&("title".to_string(), title.to_string())));
+            assert!(before[index].contains(&("handler_name".to_string(), handler.to_string())));
+        }
+        let mut muxer = AVFormatContextOutput::create(&path(&output)).unwrap();
+        for stream in source.streams() {
+            let mut target = muxer.new_stream();
+            target.set_time_base(stream.time_base);
+            let mut codecpar = stream.codecpar().clone();
+            unsafe { (*codecpar.as_mut_ptr()).codec_tag = 0 };
+            target.set_codecpar(codecpar);
+            target.set_metadata(stream.metadata().as_deref().cloned());
+        }
+        crate::ffmpeg_utils::write_container_header(&mut muxer).unwrap();
+        while let Some(mut packet) = source.read_packet().unwrap() {
+            let index = packet.stream_index as usize;
+            packet.rescale_ts(
+                source.streams()[index].time_base,
+                muxer.streams()[index].time_base,
+            );
+            muxer.interleaved_write_frame(&mut packet).unwrap();
+        }
+        muxer.write_trailer().unwrap();
+        drop(muxer);
+        let after = AVFormatContextInput::open(&path(&output)).unwrap();
+        let linked_tags: Vec<_> = (0..2).map(|index| tags(&after, index)).collect();
+        let version = unsafe { CStr::from_ptr(rsmpeg::ffi::av_version_info()) }.to_string_lossy();
+        for (index, (title, handler)) in expected.iter().enumerate() {
+            assert!(linked_tags[index].contains(&("handler_name".to_string(), handler.to_string())));
+            if version == "8.1.2" {
+                assert!(linked_tags[index].contains(&("name".to_string(), title.to_string())));
+            }
+            for (key, value) in &linked_tags[index] {
+                if key == "title" || key == "name" {
+                    assert_eq!(value, title);
+                }
+            }
+        }
+        let matched_names = expected.iter().enumerate().all(|(index, (title, _))| {
+            linked_tags[index].contains(&("name".to_string(), title.to_string()))
+                && !linked_tags[index].iter().any(|(key, _)| key == "title")
+        });
+        let comparison = compare_inventory(&probe(&input).unwrap(), &probe(&output).unwrap());
+        if matched_names {
+            comparison.expect("exact per-track MP4 names and handlers must match");
+            fs::copy(&input, &plan.input_path).unwrap();
+            let original = fs::read(&plan.input_path).unwrap();
+            let guard = Guard::start_under(&plan, &rollback, root.path()).unwrap();
+            fs::copy(&output, &plan.temp_output_path).unwrap();
+            guard
+                .finish(&plan)
+                .expect("guard must promote matching MP4 title names");
+            assert!(!plan.input_path.exists());
+            assert_eq!(
+                fs::read(&plan.final_output_path).unwrap(),
+                fs::read(&output).unwrap()
+            );
+            let retained = fs::read_dir(&rollback)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "rollback"))
+                .unwrap();
+            assert_eq!(fs::read(retained).unwrap(), original);
+        } else {
+            let error = comparison.expect_err("missing titles and names must be held");
+            assert!(
+                format!("{error:#}").contains("stream metadata"),
+                "{error:#}"
+            );
+        }
+        let external = Command::new("ffprobe")
+            .args(["-v", "error", "-show_entries", "stream_tags", "-of", "json"])
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(external.status.success());
+        let external: Value = serde_json::from_slice(&external.stdout).unwrap();
+        eprintln!("linked FFmpeg {version} title experiment: input={before:?} linked={linked_tags:?} external={external}");
+    }
+
+    #[test]
+    fn child_guard_without_external_ffmpeg() {
+        let Some(root) = std::env::var_os("DPN_TEST_NO_FFMPEG_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let plan = child_plan(&root);
+        let original = fs::read(&plan.input_path).unwrap();
+        let guard = Guard::start_under(&plan, &root.join("rollback"), &root)
+            .expect("guard must inventory media without external executables");
+        if let Some(candidate) = std::env::var_os("DPN_TEST_CANDIDATE_FIXTURE") {
+            fs::copy(candidate, &plan.temp_output_path).unwrap();
+        } else {
+            fs::copy(&plan.input_path, &plan.temp_output_path).unwrap();
+        }
+        if std::env::var_os("DPN_TEST_MULTI_TRACK").is_some() {
+            let inventory = probe(&plan.input_path).unwrap();
+            assert_eq!(inventory["streams"].as_array().unwrap().len(), 5);
+            assert!(inventory["streams"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["codec_type"] == "subtitle"
+                    && tag(s, "title") == Some("English Signs")
+                    && tag(s, "language") == Some("eng")));
+            assert_eq!(inventory["chapters"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                tag(&inventory["format"], "title"),
+                Some("Synthetic Collection")
+            );
+        }
+        if let Ok(position) = std::env::var("DPN_TEST_CORRUPT_POS") {
+            let before = probe(&plan.temp_output_path).unwrap();
+            let size: usize = std::env::var("DPN_TEST_CORRUPT_SIZE")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut candidate = OpenOptions::new()
+                .write(true)
+                .open(&plan.temp_output_path)
+                .unwrap();
+            candidate
+                .seek(SeekFrom::Start(position.parse().unwrap()))
+                .unwrap();
+            candidate.write_all(&vec![0xff; size]).unwrap();
+            candidate.flush().unwrap();
+            assert_eq!(probe(&plan.temp_output_path).unwrap(), before);
+            let error = guard.finish(&plan).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("strict full video/audio decode failed"),
+                "{error:#}"
+            );
+            assert_eq!(fs::read(&plan.input_path).unwrap(), original);
+            assert!(!plan.final_output_path.exists());
+        } else if let Ok(expected) = std::env::var("DPN_TEST_EXPECT_INVENTORY_ERROR") {
+            let error = guard.finish(&plan).unwrap_err();
+            assert!(format!("{error:#}").contains(&expected), "{error:#}");
+            assert_eq!(fs::read(&plan.input_path).unwrap(), original);
+            assert!(!plan.final_output_path.exists());
+        } else {
+            guard
+                .finish(&plan)
+                .expect("guard must decode media without external executables");
+            assert!(!plan.input_path.exists());
+            assert_eq!(fs::read(&plan.final_output_path).unwrap(), original);
+        }
+        let retained = fs::read_dir(root.join("rollback"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "rollback"))
+            .unwrap();
+        assert_eq!(fs::read(retained).unwrap(), original);
+    }
+
+    #[test]
+    fn guard_succeeds_with_no_ffmpeg_or_ffprobe_on_path() {
+        let Some((root, _, _)) = fixture() else {
+            return;
+        };
+        let empty_path = root.path().join("empty-path");
+        fs::create_dir(&empty_path).unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "servarr::safe_replacement::tests::child_guard_without_external_ffmpeg",
+                "--nocapture",
+            ])
+            .env("PATH", &empty_path)
+            .env("DPN_TEST_NO_FFMPEG_ROOT", root.path())
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "guard unexpectedly requires an external executable"
+        );
+    }
+
+    #[test]
+    fn isolated_multi_track_validation_and_secondary_corruption() {
+        for case in ["valid", "audio", "video", "subtitle", "title"] {
+            let corrupt = match case {
+                "audio" => Some("a:1"),
+                "video" => Some("v:1"),
+                _ => None,
+            };
+            let Some((root, plan, _)) = fixture() else {
+                return;
+            };
+            let subtitle = root.path().join("subtitle.srt");
+            let chapters = root.path().join("chapters.txt");
+            fs::write(
+                &subtitle,
+                "1\n00:00:00,100 --> 00:00:01,000\nSynthetic signs\n",
+            )
+            .unwrap();
+            fs::write(&chapters, ";FFMETADATA1\ntitle=Synthetic Collection\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\ntitle=Chapter One\n").unwrap();
+            assert!(Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=128x96:rate=25:duration=5",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=96x64:rate=25:duration=5",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=400:duration=5",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=800:duration=5",
+                    "-i",
+                ])
+                .arg(&subtitle)
+                .args(["-f", "ffmetadata", "-i"])
+                .arg(&chapters)
+                .args([
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "1:v",
+                    "-map",
+                    "2:a",
+                    "-map",
+                    "3:a",
+                    "-map",
+                    "4:s",
+                    "-map_metadata",
+                    "5",
+                    "-map_chapters",
+                    "5",
+                    "-c:v",
+                    "mpeg4",
+                    "-q:v",
+                    "4",
+                    "-c:a",
+                    "aac",
+                    "-c:s",
+                    "srt",
+                    "-threads",
+                    "1",
+                    "-metadata:s:v:0",
+                    "title=Main Video",
+                    "-metadata:s:v:1",
+                    "title=Alternate Video",
+                    "-metadata:s:a:0",
+                    "title=Main Audio",
+                    "-metadata:s:a:1",
+                    "title=Commentary",
+                    "-metadata:s:s:0",
+                    "title=English Signs",
+                    "-metadata:s:s:0",
+                    "language=eng",
+                    "-f",
+                    "matroska",
+                ])
+                .arg(&plan.input_path)
+                .status()
+                .unwrap()
+                .success());
+            if corrupt.is_some() {
+                // MP4 packet positions point to elementary payload, unlike Matroska
+                // packet positions which can include the enclosing block header.
+                assert!(Command::new("ffmpeg")
+                    .args([
+                        "-v",
+                        "error",
+                        "-y",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "testsrc2=size=128x96:rate=25:duration=5",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "testsrc2=size=96x64:rate=25:duration=5",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "sine=frequency=400:duration=5",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "sine=frequency=800:duration=5",
+                        "-map",
+                        "0:v",
+                        "-map",
+                        "1:v",
+                        "-map",
+                        "2:a",
+                        "-map",
+                        "3:a",
+                        "-c:v",
+                        "mpeg4",
+                        "-q:v",
+                        "4",
+                        "-c:a",
+                        "aac",
+                        "-threads",
+                        "1",
+                        "-metadata:s:v:0",
+                        "language=eng",
+                        "-metadata:s:v:1",
+                        "language=deu",
+                        "-metadata:s:a:0",
+                        "language=eng",
+                        "-metadata:s:a:1",
+                        "language=deu",
+                    ])
+                    .arg(&plan.input_path)
+                    .status()
+                    .unwrap()
+                    .success());
+            }
+            let empty_path = root.path().join("empty-path");
+            fs::create_dir(&empty_path).unwrap();
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "servarr::safe_replacement::tests::child_guard_without_external_ffmpeg",
+                    "--nocapture",
+                ])
+                .env("PATH", &empty_path)
+                .env("DPN_TEST_NO_FFMPEG_ROOT", root.path());
+            if corrupt.is_none() {
+                child.env("DPN_TEST_MULTI_TRACK", "1");
+            }
+            if case == "subtitle" || case == "title" {
+                let candidate = root.path().join("candidate.mkv");
+                let mut command = Command::new("ffmpeg");
+                command
+                    .args(["-v", "error", "-i"])
+                    .arg(&plan.input_path)
+                    .args(["-map", "0"]);
+                if case == "subtitle" {
+                    command.args(["-map", "-0:s"]);
+                }
+                if case == "title" {
+                    command.args(["-metadata:s:a:1", "title=Tampered"]);
+                }
+                assert!(command
+                    .args(["-c", "copy"])
+                    .arg(&candidate)
+                    .status()
+                    .unwrap()
+                    .success());
+                child.env("DPN_TEST_CANDIDATE_FIXTURE", &candidate).env(
+                    "DPN_TEST_EXPECT_INVENTORY_ERROR",
+                    if case == "subtitle" {
+                        "stream count changed"
+                    } else {
+                        "stream metadata"
+                    },
+                );
+            }
+            if let Some(stream) = corrupt {
+                let output = Command::new("ffprobe")
+                    .args([
+                        "-v",
+                        "error",
+                        "-select_streams",
+                        stream,
+                        "-show_packets",
+                        "-show_entries",
+                        "packet=pos,size",
+                        "-of",
+                        "json",
+                    ])
+                    .arg(&plan.input_path)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success());
+                let packets: Value = serde_json::from_slice(&output.stdout).unwrap();
+                let packets = packets["packets"].as_array().unwrap();
+                let packet = &packets[packets.len() / 2];
+                child
+                    .env("DPN_TEST_CORRUPT_POS", packet["pos"].as_str().unwrap())
+                    .env("DPN_TEST_CORRUPT_SIZE", packet["size"].as_str().unwrap());
+            }
+            assert!(child.status().unwrap().success(), "case {case}");
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct SideDataFixture {
+        rotation: Option<f64>,
+        mastering_max: Option<i32>,
+        light: Option<(u32, u32)>,
+    }
+
+    fn write_side_data_fixture(input: &Path, output_path: &Path, data: SideDataFixture) {
+        write_side_data_fixture_with_moov_placement(input, output_path, data, false);
+    }
+
+    fn write_side_data_fixture_with_moov_placement(
+        input: &Path,
+        output_path: &Path,
+        data: SideDataFixture,
+        moov_at_end: bool,
+    ) {
+        use rsmpeg::ffi;
+        let path = |path: &Path| CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut source = rsmpeg::avformat::AVFormatContextInput::open(&path(input)).unwrap();
+        let mut output =
+            rsmpeg::avformat::AVFormatContextOutput::create(&path(output_path)).unwrap();
+        for stream in source.streams() {
+            let mut dst = output.new_stream();
+            dst.set_time_base(stream.time_base);
+            let mut cp = stream.codecpar().clone();
+            if cp.codec_type == ffi::AVMEDIA_TYPE_VIDEO {
+                let cp = unsafe { &mut *cp.as_mut_ptr() };
+                let mut add = |kind, size| {
+                    let side = unsafe {
+                        ffi::av_packet_side_data_new(
+                            &mut cp.coded_side_data,
+                            &mut cp.nb_coded_side_data,
+                            kind,
+                            size,
+                            0,
+                        )
+                    };
+                    assert!(!side.is_null());
+                    unsafe { (*side).data }
+                };
+                if let Some(angle) = data.rotation {
+                    let matrix = add(ffi::AV_PKT_DATA_DISPLAYMATRIX, 9 * 4);
+                    unsafe {
+                        ffi::av_display_rotation_set(matrix.cast(), angle);
+                    }
+                }
+                if let Some(max) = data.mastering_max {
+                    let p = add(
+                        ffi::AV_PKT_DATA_MASTERING_DISPLAY_METADATA,
+                        std::mem::size_of::<ffi::AVMasteringDisplayMetadata>(),
+                    );
+                    let q = |num, den| ffi::AVRational { num, den };
+                    let metadata = ffi::AVMasteringDisplayMetadata {
+                        display_primaries: [
+                            [q(34000, 50000), q(16000, 50000)],
+                            [q(13250, 50000), q(34500, 50000)],
+                            [q(7500, 50000), q(3000, 50000)],
+                        ],
+                        white_point: [q(15635, 50000), q(16450, 50000)],
+                        min_luminance: q(50, 10000),
+                        max_luminance: q(max, 1),
+                        has_primaries: 1,
+                        has_luminance: 1,
+                    };
+                    unsafe {
+                        p.cast::<ffi::AVMasteringDisplayMetadata>()
+                            .write_unaligned(metadata);
+                    }
+                }
+                if let Some((max, average)) = data.light {
+                    let p = add(
+                        ffi::AV_PKT_DATA_CONTENT_LIGHT_LEVEL,
+                        std::mem::size_of::<ffi::AVContentLightMetadata>(),
+                    );
+                    let metadata = ffi::AVContentLightMetadata {
+                        MaxCLL: max,
+                        MaxFALL: average,
+                    };
+                    unsafe {
+                        p.cast::<ffi::AVContentLightMetadata>()
+                            .write_unaligned(metadata);
+                    }
+                }
+            }
+            dst.set_codecpar(cp);
+            dst.set_metadata(stream.metadata().as_deref().cloned());
+        }
+        if moov_at_end {
+            output.write_header(&mut None).unwrap();
+        } else {
+            crate::ffmpeg_utils::write_container_header(&mut output).unwrap();
+        }
+        while let Some(mut packet) = source.read_packet().unwrap() {
+            let index = packet.stream_index as usize;
+            packet.rescale_ts(
+                source.streams()[index].time_base,
+                output.streams()[index].time_base,
+            );
+            output.interleaved_write_frame(&mut packet).unwrap();
+        }
+        output.write_trailer().unwrap();
+    }
+
+    fn duplicate_mp4_hdr_box(input: &Path, output: &Path, kind: &[u8; 4]) {
+        fn find(data: &[u8], start: usize, end: usize, path: &[[u8; 4]]) -> Option<Vec<usize>> {
+            let mut pos = start;
+            while pos + 8 <= end {
+                let size = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+                assert!(size >= 8 && pos + size <= end);
+                if data[pos + 4..pos + 8] == path[0] {
+                    if path.len() == 1 {
+                        return Some(vec![pos]);
+                    }
+                    let skip = match &path[0] {
+                        b"stsd" => 16,
+                        b"mp4v" => 86,
+                        _ => 8,
+                    };
+                    if pos + skip <= pos + size {
+                        if let Some(mut found) = find(data, pos + skip, pos + size, &path[1..]) {
+                            found.insert(0, pos);
+                            return Some(found);
+                        }
+                    }
+                }
+                pos += size;
+            }
+            None
+        }
+        let mut bytes = fs::read(input).unwrap();
+        let path = [
+            *b"moov", *b"trak", *b"mdia", *b"minf", *b"stbl", *b"stsd", *b"mp4v", *kind,
+        ];
+        let ancestors = find(&bytes, 0, bytes.len(), &path).expect("HDR box in video sample entry");
+        let mdat = find(&bytes, 0, bytes.len(), &[*b"mdat"]).unwrap()[0];
+        assert!(mdat < ancestors[0], "fixture must put mdat before moov");
+        let original = *ancestors.last().unwrap();
+        let size = u32::from_be_bytes(bytes[original..original + 4].try_into().unwrap()) as usize;
+        let mut duplicate = bytes[original..original + size].to_vec();
+        match kind {
+            b"mdcv" => duplicate[24..28].copy_from_slice(&12_000_000_u32.to_be_bytes()),
+            b"clli" => duplicate[8..10].copy_from_slice(&1200_u16.to_be_bytes()),
+            _ => panic!("unexpected HDR box"),
+        }
+        assert_ne!(&duplicate[..], &bytes[original..original + size]);
+        for &offset in &ancestors[..ancestors.len() - 1] {
+            let old = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap());
+            bytes[offset..offset + 4].copy_from_slice(&(old + size as u32).to_be_bytes());
+        }
+        bytes.splice(original + size..original + size, duplicate);
+        fs::write(output, bytes).unwrap();
+    }
+
+    #[test]
+    fn discarded_duplicate_hdr_boxes_hold_source_and_candidate() {
+        for kind in [b"mdcv", b"clli"] {
+            for corrupt_source in [true, false] {
+                let Some((root, plan, rollback)) = fixture() else {
+                    return;
+                };
+                let valid = root.path().join("valid.mp4");
+                let duplicate = root.path().join("duplicate.mp4");
+                let data = SideDataFixture {
+                    rotation: None,
+                    mastering_max: Some(1000),
+                    light: Some((1000, 400)),
+                };
+                write_side_data_fixture_with_moov_placement(&plan.input_path, &valid, data, true);
+                duplicate_mp4_hdr_box(&valid, &duplicate, kind);
+                let raw_side_data = |path: &Path| {
+                    let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+                    let input = rsmpeg::avformat::AVFormatContextInput::open(&path).unwrap();
+                    let cp = input.streams()[0].codecpar();
+                    media::side_data(unsafe { &*cp.as_ptr() }).unwrap()
+                };
+                assert_eq!(
+                    raw_side_data(&valid),
+                    raw_side_data(&duplicate),
+                    "FFmpeg exposes only the first box"
+                );
+                let error = probe(&duplicate).unwrap_err();
+                assert!(
+                    format!("{error:#}")
+                        .contains("discarded duplicate or unsupported container HDR metadata"),
+                    "{error:#}"
+                );
+                if corrupt_source {
+                    fs::copy(&duplicate, &plan.input_path).unwrap();
+                    let original = fs::read(&plan.input_path).unwrap();
+                    let error = Guard::start_under(&plan, &rollback, root.path())
+                        .err()
+                        .expect("duplicate source must be held");
+                    assert!(format!("{error:#}")
+                        .contains("discarded duplicate or unsupported container HDR metadata"));
+                    assert_eq!(fs::read(&plan.input_path).unwrap(), original);
+                    assert!(!plan.final_output_path.exists());
+                } else {
+                    fs::copy(&valid, &plan.input_path).unwrap();
+                    let original = fs::read(&plan.input_path).unwrap();
+                    let guard = Guard::start_under(&plan, &rollback, root.path()).unwrap();
+                    fs::copy(&duplicate, &plan.temp_output_path).unwrap();
+                    let error = guard.finish(&plan).unwrap_err();
+                    assert!(format!("{error:#}")
+                        .contains("discarded duplicate or unsupported container HDR metadata"));
+                    assert_eq!(fs::read(&plan.input_path).unwrap(), original);
+                    assert!(!plan.final_output_path.exists());
+                    let retained = fs::read_dir(&rollback)
+                        .unwrap()
+                        .map(|e| e.unwrap().path())
+                        .find(|path| path.extension().is_some_and(|ext| ext == "rollback"))
+                        .unwrap();
+                    assert_eq!(fs::read(retained).unwrap(), original);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn display_matrix_and_hdr_side_data_must_match_exactly() {
+        let base = SideDataFixture {
+            rotation: Some(90.0),
+            mastering_max: Some(1000),
+            light: Some((1000, 400)),
+        };
+        let none = SideDataFixture {
+            rotation: None,
+            mastering_max: None,
+            light: None,
+        };
+        for case in [
+            "preserved",
+            "rotation",
+            "mastering",
+            "light",
+            "removed",
+            "added",
+        ] {
+            let Some((root, plan, rollback)) = fixture() else {
+                return;
+            };
+            let source = root.path().join("source-variant.mp4");
+            let candidate = root.path().join("candidate-variant.mp4");
+            let source_data = if case == "added" { none } else { base };
+            let mut candidate_data = base;
+            match case {
+                "rotation" => candidate_data.rotation = Some(180.0),
+                "mastering" => candidate_data.mastering_max = Some(1200),
+                "light" => candidate_data.light = Some((1200, 400)),
+                "removed" => candidate_data.light = None,
+                _ => {}
+            }
+            write_side_data_fixture(&plan.input_path, &source, source_data);
+            write_side_data_fixture(&plan.input_path, &candidate, candidate_data);
+            let source_inventory = probe(&source).unwrap();
+            let candidate_inventory = probe(&candidate).unwrap();
+            if case != "added" {
+                assert_eq!(
+                    source_inventory["streams"][0]["side_data_list"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    3
+                );
+            }
+            assert_eq!(
+                candidate_inventory["streams"][0]["side_data_list"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                if case == "removed" { 2 } else { 3 }
+            );
+            fs::rename(&source, &plan.input_path).unwrap();
+            let original = fs::read(&plan.input_path).unwrap();
+            let guard = Guard::start_under(&plan, &rollback, root.path()).unwrap();
+            fs::copy(&candidate, &plan.temp_output_path).unwrap();
+            if case == "preserved" {
+                guard
+                    .finish(&plan)
+                    .expect("matching side data must be accepted");
+                assert!(!plan.input_path.exists());
+                assert_eq!(
+                    fs::read(&plan.final_output_path).unwrap(),
+                    fs::read(&candidate).unwrap()
+                );
+            } else {
+                let error = guard.finish(&plan).unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("side data was not preserved exactly"),
+                    "{case}: {error:#}"
+                );
+                assert_eq!(fs::read(&plan.input_path).unwrap(), original);
+                assert!(!plan.final_output_path.exists());
+            }
+            let retained = fs::read_dir(&rollback)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "rollback"))
+                .unwrap();
+            assert_eq!(fs::read(retained).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn unknown_stereo_side_data_holds_source_and_candidate() {
+        let Some((root, plan, rollback)) = fixture() else {
+            return;
+        };
+        let stereo = root.path().join("stereo.mkv");
+        assert!(Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&plan.input_path)
+            .args([
+                "-map",
+                "0",
+                "-c",
+                "copy",
+                "-metadata:s:v:0",
+                "stereo_mode=left_right"
+            ])
+            .arg(&stereo)
+            .status()
+            .unwrap()
+            .success());
+        let original = fs::read(&plan.input_path).unwrap();
+        let guard = Guard::start_under(&plan, &rollback, root.path()).unwrap();
+        fs::copy(&stereo, &plan.temp_output_path).unwrap();
+        let error = guard.finish(&plan).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unsupported stream side data type"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(&plan.input_path).unwrap(), original);
+        let retained = fs::read_dir(&rollback)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "rollback"))
+            .unwrap();
+        assert_eq!(fs::read(retained).unwrap(), original);
+        assert!(!plan.final_output_path.exists());
+        fs::remove_file(&plan.temp_output_path).unwrap();
+        fs::rename(&stereo, &plan.input_path).unwrap();
+        let original = fs::read(&plan.input_path).unwrap();
+        let error = Guard::start_under(&plan, &rollback, root.path())
+            .err()
+            .expect("unknown source side data must be held");
+        assert!(
+            format!("{error:#}").contains("unsupported stream side data type"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(&plan.input_path).unwrap(), original);
+        assert!(!plan.final_output_path.exists());
     }
 
     #[test]

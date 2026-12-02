@@ -1328,6 +1328,10 @@ mod tests {
         assert!(inventory["streams"][0].get("duration").is_none());
         assert!(inventory["streams"][0]["tags"]["DURATION"].is_string());
         let original = fs::read(&input).unwrap();
+        let empty_path = root.join("empty-path");
+        fs::create_dir(&empty_path).unwrap();
+        // This child process runs only this test; fixture generation is complete.
+        std::env::set_var("PATH", &empty_path);
         let final_path = library.join("episode.fixed.mp4");
         let temp = servarr::staging_path_for(&final_path);
         let plan = ReplacePlan {
