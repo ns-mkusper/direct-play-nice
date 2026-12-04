@@ -8,7 +8,6 @@ use rsmpeg::error::RsmpegError;
 use rsmpeg::ffi;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -448,9 +447,7 @@ fn probe_in_process(path: &Path) -> Result<Value> {
 struct VideoTiming {
     hash: Sha256,
     base: ffi::AVRational,
-    seen: HashSet<i64>,
-    minimum: Option<i64>,
-    durations: Vec<i64>,
+    packets: Vec<(i64, i64, i32)>,
 }
 
 const MAX_VIDEO_PACKETS: usize = 2_000_000;
@@ -476,9 +473,7 @@ impl VideoTiming {
         Ok(Self {
             hash,
             base,
-            seen: HashSet::new(),
-            minimum: None,
-            durations: Vec::new(),
+            packets: Vec::new(),
         })
     }
 
@@ -491,37 +486,47 @@ impl VideoTiming {
         {
             bail!("unsupported or corrupt video packet timing metadata");
         }
-        if self.seen.len() >= MAX_VIDEO_PACKETS {
+        if self.packets.len() >= MAX_VIDEO_PACKETS {
             bail!("video packet count exceeds strict timing limit");
         }
-        if self.seen.contains(&pts) {
-            bail!("duplicate video packet presentation timestamp is ambiguous");
-        }
-        self.seen
+        self.packets
             .try_reserve(1)
-            .context("allocating video timestamp set")?;
-        self.seen.insert(pts);
-        self.minimum = Some(self.minimum.map_or(pts, |value| value.min(pts)));
-        self.durations
-            .try_reserve(1)
-            .context("allocating video duration evidence")?;
-        self.durations.push(duration);
-        self.hash.update(flags.to_le_bytes());
-        let (num, den) = normalized_time(pts, self.base)?;
-        self.hash.update(num.to_le_bytes());
-        self.hash.update(den.to_le_bytes());
+            .context("allocating video timing evidence")?;
+        self.packets.push((pts, duration, flags));
         Ok(())
     }
 
-    fn finish(self) -> Result<Value> {
+    fn finish(mut self) -> Result<Value> {
+        // Re-encoding can change packet decode order and keyframe locations.
+        self.packets.sort_unstable_by_key(|packet| packet.0);
         let minimum = self
-            .minimum
-            .context("video stream has no comparable packets")?;
+            .packets
+            .first()
+            .context("video stream has no comparable packets")?
+            .0;
         let (num, den) = normalized_time(minimum, self.base)?;
+        let count = self.packets.len();
+        let mut durations = Vec::new();
+        durations
+            .try_reserve_exact(self.packets.len())
+            .context("allocating video durations")?;
+        let mut previous = None;
+        for (pts, duration, flags) in self.packets {
+            if previous == Some(pts) {
+                bail!("duplicate video packet presentation timestamp is ambiguous");
+            }
+            previous = Some(pts);
+            self.hash
+                .update((flags & !(ffi::AV_PKT_FLAG_KEY as i32)).to_le_bytes());
+            let (num, den) = normalized_time(pts, self.base)?;
+            self.hash.update(num.to_le_bytes());
+            self.hash.update(den.to_le_bytes());
+            durations.push(duration);
+        }
         Ok(
-            json!({"count": self.seen.len(), "sha256": format!("{:x}", self.hash.finalize()),
+            json!({"count": count, "sha256": format!("{:x}", self.hash.finalize()),
             "minimum_pts": [num.to_string(), den.to_string()],
-            "time_base": [self.base.num, self.base.den], "durations": self.durations}),
+            "time_base": [self.base.num, self.base.den], "durations": durations}),
         )
     }
 }
@@ -1117,6 +1122,31 @@ mod tests {
     }
 
     #[test]
+    fn video_packets_are_compared_in_presentation_order_with_durations_attached() {
+        let base = ffi::AVRational { num: 1, den: 1000 };
+        let mut source = VideoTiming::new(base).unwrap();
+        source.add(0, 41, ffi::AV_PKT_FLAG_KEY as i32, 0).unwrap();
+        source.add(83, 43, 0, 0).unwrap();
+        source.add(42, 42, 0, 0).unwrap();
+        let mut reordered = VideoTiming::new(base).unwrap();
+        reordered.add(0, 41, 0, 0).unwrap();
+        reordered
+            .add(42, 42, ffi::AV_PKT_FLAG_KEY as i32, 0)
+            .unwrap();
+        reordered.add(83, 43, 0, 0).unwrap();
+        let source = source.finish().unwrap();
+        let reordered = reordered.finish().unwrap();
+        assert_eq!(source["sha256"], reordered["sha256"]);
+        assert_eq!(source["durations"], serde_json::json!([41, 42, 43]));
+        assert_eq!(source["durations"], reordered["durations"]);
+        let mut shifted_tail = VideoTiming::new(base).unwrap();
+        shifted_tail.add(0, 41, 0, 0).unwrap();
+        shifted_tail.add(42, 42, 0, 0).unwrap();
+        shifted_tail.add(84, 43, 0, 0).unwrap();
+        assert_ne!(source["sha256"], shifted_tail.finish().unwrap()["sha256"]);
+    }
+
+    #[test]
     fn video_packet_times_are_normalized_complete_and_fail_closed() {
         let ms = ffi::AVRational { num: 1, den: 1000 };
         let clock = ffi::AVRational { num: 1, den: 90000 };
@@ -1147,7 +1177,13 @@ mod tests {
             .add(6000, 100, ffi::AV_PKT_FLAG_KEY as i32, 0)
             .unwrap();
         different_flags.add(6200, 100, 0, 0).unwrap();
-        assert_ne!(first["sha256"], different_flags.finish().unwrap()["sha256"]);
+        assert_eq!(first["sha256"], different_flags.finish().unwrap()["sha256"]);
+        let mut other_flags = VideoTiming::new(ms).unwrap();
+        other_flags
+            .add(6000, 100, ffi::AV_PKT_FLAG_DISPOSABLE as i32, 0)
+            .unwrap();
+        other_flags.add(6200, 100, 0, 0).unwrap();
+        assert_ne!(first["sha256"], other_flags.finish().unwrap()["sha256"]);
         let mut invalid = VideoTiming::new(ms).unwrap();
         assert!(invalid.add(ffi::AV_NOPTS_VALUE, 100, 0, 0).is_err());
         assert!(invalid.add(100, 0, 0, 0).is_err());
@@ -1160,7 +1196,8 @@ mod tests {
         assert!(invalid.add(100, 100, 0, 1).is_err());
         assert!(invalid.add(100, 100, 0, -1).is_err());
         invalid.add(100, 100, 0, 0).unwrap();
-        assert!(invalid.add(100, 100, 0, 0).is_err());
+        invalid.add(100, 100, 0, 0).unwrap();
+        assert!(invalid.finish().is_err());
     }
 
     #[test]

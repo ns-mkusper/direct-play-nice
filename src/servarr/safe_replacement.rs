@@ -1310,6 +1310,11 @@ mod tests {
             compare_video_timing(&source, &candidate, &source_decode, &candidate_decode).is_err()
         );
         candidate[0]["durations"][0] = 672.into();
+        candidate[0]["durations"][1] = 700.into();
+        assert!(
+            compare_video_timing(&source, &candidate, &source_decode, &candidate_decode).is_err()
+        );
+        candidate[0]["durations"][1] = 656.into();
         candidate_decode[0]["video_frames"] = 1.into();
         assert!(
             compare_video_timing(&source, &candidate, &source_decode, &candidate_decode).is_err()
@@ -2332,6 +2337,127 @@ mod tests {
             .find(|p| p.extension().is_some_and(|ext| ext == "rollback"))
             .unwrap();
         assert_eq!(fs::read(retained).unwrap(), original);
+    }
+
+    #[test]
+    fn reordered_b_frame_drop_extra_and_tail_shift_are_held() {
+        for case in ["drop", "extra", "shift_tail"] {
+            let Some((root, mut plan, rollback)) = fixture() else {
+                return;
+            };
+            let source = root.path().join("b-source.mkv");
+            let candidate = root.path().join("b-candidate.mkv");
+            let make = |path: &Path, filter: &str| {
+                assert!(Command::new("ffmpeg")
+                    .args([
+                        "-v",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "testsrc2=size=64x64:rate=24000/1001:duration=2",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "sine=sample_rate=48000:duration=2",
+                        "-vf",
+                        filter,
+                        "-fps_mode",
+                        "passthrough",
+                        "-c:v",
+                        "mpeg4",
+                        "-bf",
+                        "3",
+                        "-g",
+                        "8",
+                        "-c:a",
+                        "aac",
+                        "-threads",
+                        "1",
+                    ])
+                    .arg(path)
+                    .status()
+                    .unwrap()
+                    .success());
+            };
+            make(&source, "null");
+            make(
+                &candidate,
+                match case {
+                    "drop" => r"select=not(eq(n\,20))",
+                    "extra" => "fps=48000/1001",
+                    _ => r"setpts=PTS+if(eq(N\,47)\,0.05/TB\,0)",
+                },
+            );
+            let packets = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-fflags",
+                    "+nofillin+noparse",
+                    "-select_streams",
+                    "v:0",
+                    "-show_packets",
+                    "-show_entries",
+                    "packet=pts",
+                    "-of",
+                    "json",
+                ])
+                .arg(&source)
+                .output()
+                .unwrap();
+            assert!(packets.status.success());
+            let packet_data: Value = serde_json::from_slice(&packets.stdout).unwrap();
+            let packet_pts: Vec<_> = packet_data["packets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|packet| packet["pts"].as_i64().unwrap())
+                .collect();
+            assert!(packet_pts.windows(2).any(|pair| pair[0] > pair[1]));
+            compare_inventory(&probe(&source).unwrap(), &probe(&candidate).unwrap()).unwrap();
+            assert_eq!(
+                synthetic_audio_packets(&source),
+                synthetic_audio_packets(&candidate)
+            );
+            let before = media_payloads(&source).unwrap();
+            let after = media_payloads(&candidate).unwrap();
+            assert_eq!(before["video_timing"][0]["count"], 48);
+            if case == "drop" {
+                assert_eq!(after["video_timing"][0]["count"], 47);
+            } else if case == "extra" {
+                assert_eq!(after["video_timing"][0]["count"], 96);
+            } else {
+                assert_eq!(after["video_timing"][0]["count"], 48);
+                assert_ne!(
+                    before["video_timing"][0]["sha256"],
+                    after["video_timing"][0]["sha256"]
+                );
+            }
+            fs::copy(&source, &plan.input_path).unwrap();
+            let original = fs::read(&plan.input_path).unwrap();
+            plan.final_output_path = plan.input_path.with_file_name("output.mkv");
+            plan.temp_output_path = crate::staging::path_for(&plan.final_output_path, "tmp");
+            let guard = Guard::start_under(&plan, &rollback, root.path()).unwrap();
+            fs::copy(&candidate, &plan.temp_output_path).unwrap();
+            let error = guard.finish_fixture(&plan).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("video packet presentation timing changed"),
+                "{case}: {error:#}"
+            );
+            assert_eq!(fs::read(&plan.input_path).unwrap(), original);
+            assert_eq!(
+                fs::read(&plan.temp_output_path).unwrap(),
+                fs::read(&candidate).unwrap()
+            );
+            assert!(!plan.final_output_path.exists());
+            let retained = fs::read_dir(&rollback)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|ext| ext == "rollback"))
+                .unwrap();
+            assert_eq!(fs::read(retained).unwrap(), original);
+        }
     }
 
     #[test]
