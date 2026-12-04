@@ -1265,37 +1265,65 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn strict_matroska_real_conversion_preserves_rollback() {
-        run_unprivileged_conversion(false, false, false, false, false);
+        run_unprivileged_conversion(false, false, false, false, false, None);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn strict_subtitle_conversion_is_held_when_not_packet_identical() {
-        run_unprivileged_conversion(true, false, false, false, false);
+        run_unprivileged_conversion(true, false, false, false, false, None);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn strict_matroska_intermediate_does_not_overwrite_or_remove_competing_file() {
-        run_unprivileged_conversion(false, true, true, false, false);
+        run_unprivileged_conversion(false, true, true, false, false, None);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn strict_matroska_intermediate_is_held_before_conversion() {
-        run_unprivileged_conversion(false, true, false, false, false);
+        run_unprivileged_conversion(false, true, false, false, false, None);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn strict_fractional_frame_rate_preserves_rollback() {
-        run_unprivileged_conversion(false, false, false, true, false);
+        run_unprivileged_conversion(false, false, false, true, false, None);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn strict_b_frame_reorder_preserves_rollback() {
-        run_unprivileged_conversion(false, false, false, true, true);
+        run_unprivileged_conversion(false, false, false, true, true, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn strict_creation_time_survives_reencode() {
+        run_unprivileged_conversion(false, false, false, false, false, Some("creation"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn strict_mp4_name_is_held_with_ffmpeg_80() {
+        if unsafe { ffi::avformat_version() } != 0x3e0364 {
+            eprintln!("skipping FFmpeg 8.0 name-visibility hold test");
+            return;
+        }
+        run_unprivileged_conversion(false, false, false, false, false, Some("named"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn strict_named_audio_and_creation_time_survive_reencode() {
+        if unsafe { ffi::avformat_version() } != 0x3e0c66 {
+            eprintln!(
+                "skipping MP4 name test: linked libavformat does not match the audited name reader"
+            );
+            return;
+        }
+        run_unprivileged_conversion(false, false, false, false, false, Some("named"));
     }
 
     #[cfg(target_os = "linux")]
@@ -1305,6 +1333,7 @@ mod tests {
         competing: bool,
         fractional: bool,
         b_frames: bool,
+        metadata_fixture: Option<&str>,
     ) {
         use std::os::fd::AsRawFd;
         use std::process::Command;
@@ -1363,6 +1392,9 @@ mod tests {
         if b_frames {
             command.env("DPN_TEST_B_FRAMES", "1");
         }
+        if let Some(metadata_fixture) = metadata_fixture {
+            command.env("DPN_TEST_METADATA_FIXTURE", metadata_fixture);
+        }
         let status = command.args(["--exact", "transcoder::app::app_entry::tests::child_strict_matroska_conversion_is_unprivileged", "--nocapture"])
             .env("DPN_TEST_UNPRIVILEGED_CONVERSION_ROOT", root.path()).status().unwrap();
         assert!(status.success());
@@ -1397,7 +1429,14 @@ mod tests {
         let rollback = root.join("rollback");
         fs::create_dir(&library).unwrap();
         fs::create_dir(&rollback).unwrap();
-        let input = library.join("episode.mkv");
+        let metadata_fixture = std::env::var("DPN_TEST_METADATA_FIXTURE").ok();
+        let named_audio = metadata_fixture.as_deref() == Some("named");
+        let name_reader_unavailable = named_audio && unsafe { ffi::avformat_version() } == 0x3e0364;
+        let input = library.join(if named_audio {
+            "episode.mp4"
+        } else {
+            "episode.mkv"
+        });
         let with_subtitle = std::env::var_os("DPN_TEST_WITH_SUBTITLE").is_some();
         let target_mkv = std::env::var_os("DPN_TEST_TARGET_MKV").is_some();
         let fractional = std::env::var_os("DPN_TEST_FRACTIONAL_RATE").is_some();
@@ -1445,15 +1484,36 @@ mod tests {
                 "forced",
             ]);
         }
+        if metadata_fixture.is_some() {
+            fixture.args(["-metadata", "creation_time=2018-04-17T22:19:11.000000Z"]);
+        }
+        if named_audio {
+            fixture.args([
+                "-metadata:s:a:0",
+                "title=VF",
+                "-metadata:s:a:0",
+                "handler_name=SoundHandler",
+                "-pix_fmt",
+                "yuv444p",
+            ]);
+        }
         if b_frames {
             fixture.args(["-bf", "3", "-g", "8", "-sc_threshold", "0"]);
         }
         assert!(fixture
             .args([
                 "-c:v",
-                if b_frames { "libx264" } else { "mpeg4" },
+                if b_frames || named_audio {
+                    "libx264"
+                } else {
+                    "mpeg4"
+                },
                 "-c:a",
-                if target_mkv { "aac" } else { "mp2" },
+                if target_mkv || named_audio {
+                    "aac"
+                } else {
+                    "mp2"
+                },
                 "-metadata:s:v:0",
                 "language=eng",
                 "-metadata:s:a:0",
@@ -1479,12 +1539,52 @@ mod tests {
             assert_eq!(inventory["streams"][0]["time_base"], "1/1000");
             assert_eq!(inventory["streams"][0]["r_frame_rate"], "24000/1001");
         }
-        assert!(inventory["streams"][0].get("duration").is_none());
-        assert!(inventory["streams"][0]["tags"]["DURATION"].is_string());
+        if !named_audio {
+            assert!(inventory["streams"][0].get("duration").is_none());
+            assert!(inventory["streams"][0]["tags"]["DURATION"].is_string());
+        }
         assert_eq!(
             inventory["streams"][1]["codec_name"],
-            if target_mkv { "aac" } else { "mp2" }
+            if target_mkv || named_audio {
+                "aac"
+            } else {
+                "mp2"
+            }
         );
+        let check_metadata = |path: &std::path::Path| {
+            use rsmpeg::avformat::AVFormatContextInput;
+            let path = CString::new(path.to_str().unwrap()).unwrap();
+            let context = AVFormatContextInput::open(&path).unwrap();
+            let global = context.metadata().unwrap();
+            assert_eq!(
+                global
+                    .get(cstr::cstr!("creation_time"), None, 0)
+                    .unwrap()
+                    .value(),
+                cstr::cstr!("2018-04-17T22:19:11.000000Z")
+            );
+            if named_audio {
+                let streams = context.streams();
+                let tags = streams[1].metadata().unwrap();
+                if name_reader_unavailable {
+                    assert!(tags.get(cstr::cstr!("name"), None, 0).is_none());
+                } else {
+                    assert_eq!(
+                        tags.get(cstr::cstr!("name"), None, 0).unwrap().value(),
+                        cstr::cstr!("VF")
+                    );
+                }
+                assert_eq!(
+                    tags.get(cstr::cstr!("handler_name"), None, 0)
+                        .unwrap()
+                        .value(),
+                    cstr::cstr!("SoundHandler")
+                );
+            }
+        };
+        if metadata_fixture.is_some() {
+            check_metadata(&input);
+        }
         if with_subtitle {
             assert_eq!(inventory["streams"][2]["tags"]["title"], "Signs");
             assert_eq!(inventory["streams"][2]["disposition"]["forced"], 1);
@@ -1554,7 +1654,18 @@ mod tests {
         args.servarr_rollback_dir = Some(rollback.clone());
         let result = run_conversion(&args, Some(plan), &None, Some(&root));
 
-        if target_mkv {
+        if name_reader_unavailable {
+            let error = result.expect_err("unverifiable MP4 track name must be held");
+            assert!(
+                format!("{error:#}").contains("source name preservation requires audited"),
+                "{error:#}"
+            );
+            assert_eq!(fs::read(&input).unwrap(), original);
+            assert!(!final_path.exists());
+            assert!(!temp.exists());
+            assert!(fs::read_dir(&rollback).unwrap().next().is_none());
+            return;
+        } else if target_mkv {
             let error = result.expect_err("strict Matroska intermediate must be held");
             if competing {
                 assert!(format!("{error:#}").contains("already exists"), "{error:#}");
@@ -1588,6 +1699,9 @@ mod tests {
             result.expect("unprivileged guarded conversion must succeed");
             assert!(!input.exists());
             assert!(final_path.is_file());
+            if metadata_fixture.is_some() {
+                check_metadata(&final_path);
+            }
             std::env::set_var("PATH", fixture_path);
             let output_probe = Command::new("ffprobe")
                 .args(["-v", "error", "-show_streams", "-of", "json"])
@@ -1604,6 +1718,14 @@ mod tests {
                 inventory["streams"][1]["channels"]
             );
             assert_eq!(output_inventory["streams"][1]["tags"]["language"], "eng");
+            assert_eq!(
+                output_inventory["streams"][1]["disposition"]["default"],
+                inventory["streams"][1]["disposition"]["default"]
+            );
+            assert_eq!(
+                output_inventory["streams"][1]["disposition"]["forced"],
+                inventory["streams"][1]["disposition"]["forced"]
+            );
             if let Some(mut source_packets) = original_video_packets {
                 let mut output_packets = video_packets(&final_path);
                 assert_eq!(source_packets.len(), 48);

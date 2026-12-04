@@ -297,6 +297,59 @@ fn normalized_tags(
     Ok(result)
 }
 
+fn verify_source_name_visibility(inventory: &Value, version: u32) -> Result<()> {
+    let format = inventory
+        .get("format")
+        .and_then(|value| value.get("format_name"))
+        .and_then(Value::as_str)
+        .context("source container format is unavailable")?;
+    // The MOV demuxer identifies MOV, MP4 and related containers by this same list.
+    // Only 62.12.102 has been audited to expose track-level name atoms.
+    if format.split(',').any(|name| name == "mov") && version != 0x3e0c66 {
+        bail!("strict MOV/MP4 source name preservation requires audited libavformat 62.12.102");
+    }
+    Ok(())
+}
+
+fn is_mkvmerge_derived_statistic(
+    key: &str,
+    tags: &std::collections::BTreeMap<String, String>,
+    stream: &Value,
+) -> bool {
+    let (base, suffix) = key
+        .strip_suffix("-eng")
+        .map_or((key, ""), |base| (base, "-eng"));
+    if !matches!(
+        base,
+        "bps"
+            | "duration"
+            | "number_of_frames"
+            | "number_of_bytes"
+            | "_statistics_tags"
+            | "_statistics_writing_app"
+            | "_statistics_writing_date_utc"
+    ) {
+        return false;
+    }
+    let get = |name: &str| tags.get(&format!("{name}{suffix}")).map(String::as_str);
+    if get("_statistics_tags") != Some("BPS DURATION NUMBER_OF_FRAMES NUMBER_OF_BYTES")
+        || !get("_statistics_writing_app").is_some_and(|app| app.starts_with("mkvmerge "))
+        || !get("_statistics_writing_date_utc").is_some_and(|date| !date.is_empty())
+        || !["bps", "number_of_frames", "number_of_bytes"]
+            .iter()
+            .all(|name| {
+                get(name).is_some_and(|value| {
+                    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+                })
+            })
+    {
+        return false;
+    }
+    // The unqualified DURATION is independently checked as stream timing.
+    // A language-qualified duplicate can be omitted only if it agrees with it.
+    base != "duration" || (suffix == "-eng" && get("duration") == tag(stream, "DURATION"))
+}
+
 fn compare_format(source: &Value, candidate: &Value) -> Result<()> {
     let source = source
         .get("format")
@@ -678,8 +731,14 @@ fn compare_inventory(source: &Value, candidate: &Value) -> Result<()> {
         if title_alias && expected_tags.get("handler_name") != actual_tags.get("handler_name") {
             bail!("MP4 audio title/name equivalence requires unchanged handler metadata");
         }
-        for (key, value) in expected_tags {
-            if actual_tags.get(&key) != Some(&value) && !(key == "title" && title_alias) {
+        for (key, value) in &expected_tags {
+            let derived = source_matroska
+                && matches!(
+                    source_stream.get("codec_type").and_then(Value::as_str),
+                    Some("audio" | "video")
+                )
+                && is_mkvmerge_derived_statistic(key, &expected_tags, source_stream);
+            if !derived && actual_tags.get(key) != Some(value) && !(key == "title" && title_alias) {
                 bail!("media stream metadata {key:?} was not preserved");
             }
         }
@@ -856,6 +915,7 @@ impl Guard {
         let source_metadata = FileMetadata::capture(&source)?;
         let initial_hash = digest(&mut source)?;
         let inventory = probe(&plan.input_path)?;
+        verify_source_name_visibility(&inventory, unsafe { rsmpeg::ffi::avformat_version() })?;
         // Comparing an inventory with itself also rejects unsupported and ambiguous tracks.
         compare_inventory(&inventory, &inventory)?;
         let payloads = media_payloads(&plan.input_path)?;
@@ -1151,7 +1211,11 @@ mod tests {
         let rollback = root.path().join("rollback");
         fs::create_dir(&source_dir).unwrap();
         fs::create_dir(&rollback).unwrap();
-        let input = source_dir.join("source.mp4");
+        let input = source_dir.join(if unsafe { rsmpeg::ffi::avformat_version() } == 0x3e0364 {
+            "source.mkv"
+        } else {
+            "source.mp4"
+        });
         let output = source_dir.join("output.mp4");
         let temp = crate::staging::path_for(&output, "tmp");
         let backup = source_dir.join("source.mp4.direct-play-nice.bak");
@@ -1436,6 +1500,132 @@ mod tests {
         let mut attachment = source.clone();
         attachment["streams"][2]["codec_type"] = "attachment".into();
         assert!(compare_inventory(&attachment, &attachment).is_err());
+    }
+
+    #[test]
+    fn mov_source_name_reader_must_be_audited() {
+        let mut source = inventory();
+        assert!(verify_source_name_visibility(&source, 0x3e0364).is_ok());
+        source["format"]["format_name"] = "mov,mp4,m4a,3gp,3g2,mj2".into();
+        assert!(verify_source_name_visibility(&source, 0x3e0364).is_err());
+        assert!(verify_source_name_visibility(&source, 0x3e0c66).is_ok());
+        assert!(verify_source_name_visibility(&source, 0x3e0c67).is_err());
+        source["format"]
+            .as_object_mut()
+            .unwrap()
+            .remove("format_name");
+        assert!(verify_source_name_visibility(&source, 0x3e0c66).is_err());
+    }
+
+    #[test]
+    fn mkvmerge_statistics_are_narrowly_derived() {
+        let mut source = inventory();
+        let candidate = source.clone();
+        for index in [0, 1] {
+            if source["streams"][index].get("tags").is_none() {
+                source["streams"][index]["tags"] = serde_json::json!({});
+            }
+            let tags = source["streams"][index]["tags"].as_object_mut().unwrap();
+            tags.insert("DURATION".into(), "00:00:01.000000000".into());
+            for suffix in ["", "-eng"] {
+                for (key, value) in [
+                    ("BPS", "4929727"),
+                    ("NUMBER_OF_FRAMES", "35564"),
+                    ("NUMBER_OF_BYTES", "914042301"),
+                    (
+                        "_STATISTICS_TAGS",
+                        "BPS DURATION NUMBER_OF_FRAMES NUMBER_OF_BYTES",
+                    ),
+                    (
+                        "_STATISTICS_WRITING_APP",
+                        "mkvmerge v9.2.0 ('Photograph') 64bit",
+                    ),
+                    ("_STATISTICS_WRITING_DATE_UTC", "2018-04-17 22:19:11"),
+                ] {
+                    tags.insert(format!("{key}{suffix}"), value.into());
+                }
+            }
+            tags.insert("DURATION-eng".into(), "00:00:01.000000000".into());
+        }
+        compare_inventory(&source, &candidate).unwrap();
+        let mut changed = candidate.clone();
+        changed["streams"][0]["tags"]["BPS"] = "1".into();
+        compare_inventory(&source, &changed).unwrap();
+        let mut unknown = source.clone();
+        unknown["streams"][0]["tags"]["BPS-fra"] = "123".into();
+        assert!(compare_inventory(&unknown, &candidate).is_err());
+        let mut wrong_marker = source.clone();
+        wrong_marker["streams"][0]["tags"]["_STATISTICS_TAGS"] = "BPS TITLE".into();
+        assert!(compare_inventory(&wrong_marker, &candidate).is_err());
+        let mut bad_duration = source.clone();
+        bad_duration["streams"][0]["tags"]["DURATION-eng"] = "00:00:02.000000000".into();
+        assert!(compare_inventory(&bad_duration, &candidate).is_err());
+        let mut non_matroska = source.clone();
+        non_matroska["format"]["format_name"] = "mov,mp4,m4a,3gp,3g2,mj2".into();
+        assert!(compare_inventory(&non_matroska, &candidate).is_err());
+        for key in ["title", "language", "name"] {
+            let mut substantive = source.clone();
+            substantive["streams"][1]["tags"][key] = "changed".into();
+            assert!(
+                compare_inventory(&substantive, &candidate).is_err(),
+                "{key}"
+            );
+        }
+        let mut flags = candidate.clone();
+        flags["streams"][1]["disposition"]["forced"] = 1.into();
+        assert!(compare_inventory(&source, &flags).is_err());
+    }
+
+    #[test]
+    fn creation_time_and_audio_name_remain_required() {
+        let mut source = inventory();
+        source["format"]["tags"]["creation_time"] = "2018-04-17T22:19:11.000000Z".into();
+        source["streams"][1]["tags"]
+            .as_object_mut()
+            .unwrap()
+            .remove("title");
+        source["streams"][1]["tags"]["name"] = "VF".into();
+        source["streams"][1]["tags"]["handler_name"] = "SoundHandler".into();
+        let mut output = source.clone();
+        output["format"]["format_name"] = "mov,mp4,m4a,3gp,3g2,mj2".into();
+        output["format"]["tags"]["major_brand"] = "isom".into();
+        compare_inventory(&source, &output).unwrap();
+        let mut changed = output.clone();
+        changed["format"]["tags"]
+            .as_object_mut()
+            .unwrap()
+            .remove("creation_time");
+        assert!(
+            format!("{:#}", compare_inventory(&source, &changed).unwrap_err())
+                .contains("creation_time")
+        );
+        changed["format"]["tags"]["creation_time"] = "2018-04-17T22:19:12.000000Z".into();
+        assert!(
+            format!("{:#}", compare_inventory(&source, &changed).unwrap_err())
+                .contains("creation_time")
+        );
+        let mut changed = output.clone();
+        changed["streams"][1]["tags"]
+            .as_object_mut()
+            .unwrap()
+            .remove("name");
+        assert!(
+            format!("{:#}", compare_inventory(&source, &changed).unwrap_err()).contains("name")
+        );
+        changed["streams"][1]["tags"]["name"] = "Other".into();
+        assert!(
+            format!("{:#}", compare_inventory(&source, &changed).unwrap_err()).contains("name")
+        );
+        let mut changed = output.clone();
+        changed["streams"][1]["disposition"]["forced"] = 1.into();
+        assert!(compare_inventory(&source, &changed).is_err());
+        let mut stats_source = source.clone();
+        stats_source["streams"][0]["tags"]["BPS"] = "4929727".into();
+        assert!(format!(
+            "{:#}",
+            compare_inventory(&stats_source, &output).unwrap_err()
+        )
+        .contains("bps"));
     }
 
     #[test]
@@ -1877,6 +2067,10 @@ mod tests {
 
     #[test]
     fn video_start_shift_is_held_with_unchanged_audio_packets() {
+        if unsafe { rsmpeg::ffi::avformat_version() } == 0x3e0364 {
+            eprintln!("skipping MP4-specific timeline fixture: 8.0 holds all MOV sources");
+            return;
+        }
         fn find(data: &[u8], start: usize, end: usize, path: &[[u8; 4]]) -> Option<Vec<usize>> {
             let mut pos = start;
             while pos + 8 <= end {
@@ -2822,7 +3016,9 @@ mod tests {
                     .err()
                     .expect("corrupt original audio must be held");
                 assert!(
-                    format!("{error:#}").contains("strict full video/audio decode failed"),
+                    format!("{error:#}").contains("strict full video/audio decode failed")
+                        || format!("{error:#}")
+                            .contains("inspecting audio/subtitle payloads and video packet timing"),
                     "{error:#}"
                 );
                 assert_eq!(fs::read(&plan.input_path).unwrap(), damaged);
@@ -2836,7 +3032,13 @@ mod tests {
         let Some((root, plan, rollback)) = fixture() else {
             return;
         };
-        let tagged = plan.input_path.with_file_name("tagged.mp4");
+        let tagged = plan.input_path.with_file_name(
+            if plan.input_path.extension().is_some_and(|ext| ext == "mkv") {
+                "tagged.mkv"
+            } else {
+                "tagged.mp4"
+            },
+        );
         assert!(Command::new("ffmpeg")
             .args(["-v", "error", "-i"])
             .arg(&plan.input_path)
@@ -2871,7 +3073,11 @@ mod tests {
 
     fn child_plan(root: &Path) -> ReplacePlan {
         let library = root.join("library");
-        let input = library.join("source.mp4");
+        let input = library.join(if unsafe { rsmpeg::ffi::avformat_version() } == 0x3e0364 {
+            "source.mkv"
+        } else {
+            "source.mp4"
+        });
         let final_output = library.join("output.mp4");
         let temp = crate::staging::path_for(&final_output, "tmp");
         ReplacePlan {
@@ -3556,6 +3762,15 @@ mod tests {
                 } else {
                     fs::copy(&valid, &plan.input_path).unwrap();
                     let original = fs::read(&plan.input_path).unwrap();
+                    if unsafe { rsmpeg::ffi::avformat_version() } == 0x3e0364 {
+                        let error = Guard::start_under(&plan, &rollback, root.path())
+                            .err()
+                            .unwrap();
+                        assert!(format!("{error:#}")
+                            .contains("source name preservation requires audited"));
+                        assert_eq!(fs::read(&plan.input_path).unwrap(), original);
+                        continue;
+                    }
                     let guard = Guard::start_under(&plan, &rollback, root.path()).unwrap();
                     fs::copy(&duplicate, &plan.temp_output_path).unwrap();
                     let error = guard.finish_fixture(&plan).unwrap_err();
@@ -3630,6 +3845,21 @@ mod tests {
             );
             fs::rename(&source, &plan.input_path).unwrap();
             let original = fs::read(&plan.input_path).unwrap();
+            if unsafe { rsmpeg::ffi::avformat_version() } == 0x3e0364 {
+                let comparison = compare_inventory(&source_inventory, &candidate_inventory);
+                if case == "preserved" {
+                    comparison.unwrap();
+                } else {
+                    assert!(format!("{:#}", comparison.unwrap_err())
+                        .contains("side data was not preserved exactly"));
+                }
+                let error = Guard::start_under(&plan, &rollback, root.path())
+                    .err()
+                    .unwrap();
+                assert!(format!("{error:#}").contains("source name preservation requires audited"));
+                assert_eq!(fs::read(&plan.input_path).unwrap(), original);
+                continue;
+            }
             let guard = Guard::start_under(&plan, &rollback, root.path()).unwrap();
             fs::copy(&candidate, &plan.temp_output_path).unwrap();
             if case == "preserved" {

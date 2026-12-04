@@ -165,10 +165,24 @@ warning-based check requires libavformat 62.3.100 or 62.12.102; other versions
 are held. FFmpeg may discard metadata without a recognized warning, so this
 check does not prove that all malformed metadata is detected. Finally,
 it checks the original's identity and hash again. Source tags must be preserved
-except for encoder identifiers and the Matroska `DURATION` tag, which DPN
-checks as timing instead. For an audio track in the same stream position in a
+except for encoder identifiers and stream `DURATION` tags. DPN checks stream
+timing separately. For Matroska audio and video streams, DPN also permits
+omitting or changing a specifically marked mkvmerge statistics set: `BPS`,
+`NUMBER_OF_FRAMES`, `NUMBER_OF_BYTES`, `_STATISTICS_TAGS`,
+`_STATISTICS_WRITING_APP` and `_STATISTICS_WRITING_DATE_UTC`, including their
+`-eng` variants. These describe the old encoding and its statistics writer,
+not the new stream. The marker, writer and numeric fields must identify the
+recognized set. A `DURATION-eng` tag may be omitted or changed only when it
+matches the source `DURATION`. Other tags remain required. For an audio track
+in the same stream position in a
 recognized MP4 brand, a missing `title` can match an identical, nonempty `name`
-value. The `handler_name`, including its absence, must be unchanged; all other
+value. For strict MP4 output, DPN supplies an audio `name` as the muxer's `title`
+when no title is present, so the muxer can write the track name. An existing
+title is never replaced. Libavformat 62.3.100 (FFmpeg 8.0) does not expose MP4
+track `name` tags, so strict mode holds all MOV/MP4 sources with that version
+before conversion. Libavformat 62.12.102 (FFmpeg 8.1.2) exposes these tags and
+is the only version audited for this check. The
+`handler_name`, including its absence, must be unchanged; all other
 source tags must still match. Conflicting output `title` and `name` values are
 rejected. This check does not establish how Plex will display a track name. DPN
 retains the rollback and metadata files after
