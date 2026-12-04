@@ -1,0 +1,20 @@
+Backport of FFmpeg commit 303510f9d1fe (code.ffmpeg.org/FFmpeg/FFmpeg/pulls/25347),
+"avcodec/cuviddec: drain queued output before parsing more input", rebased onto
+n8.1.2. A queued display entry holds a decode surface index, not a copy of
+its pixels; parsing another packet could reuse that surface and attach a later
+image to the queued timestamp.
+
+diff --git a/libavcodec/cuviddec.c b/libavcodec/cuviddec.c
+index be183fc..93f5080 100644
+--- a/libavcodec/cuviddec.c
++++ b/libavcodec/cuviddec.c
+@@ -573,7 +573,8 @@ static int cuvid_output_frame(AVCodecContext *avctx, AVFrame *frame)
+             return ret;
+     }
+ 
+-    if (!cuvid_is_buffer_full(avctx)) {
++    // Consume queued output before parsing can reuse its decode surfaces.
++    if (!av_fifo_can_read(ctx->frame_queue) && !cuvid_is_buffer_full(avctx)) {
+         AVPacket *const pkt = ctx->pkt;
+         ret = ff_decode_get_packet(avctx, pkt);
+         if (ret < 0 && ret != AVERROR_EOF)
