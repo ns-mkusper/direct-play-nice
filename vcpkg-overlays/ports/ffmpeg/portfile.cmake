@@ -1,5 +1,6 @@
-# Overlay of the upstream port at the pinned vcpkg commit. The only change is
-# the cuda-llvm block under the nvcodec feature; see vcpkg-overlays/ports/README.
+# Overlay of the upstream port at the pinned vcpkg commit. The changes are the
+# cuda-llvm block under the nvcodec feature and the 0051 CUVID backport; see
+# vcpkg-overlays/ports/README.
 vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO ffmpeg/ffmpeg
@@ -21,6 +22,7 @@ vcpkg_from_github(
         0048-backport-23039.patch
         0049-fix-twolame-pkgconfig.patch
         0050-fix-test-ld-absolute-lib-paths.patch
+        0051-cuviddec-drain-queued-output.patch # Overlay: FFmpeg 303510f9d1fe, not in any 8.x release
 )
 
 if(SOURCE_PATH MATCHES " ")
