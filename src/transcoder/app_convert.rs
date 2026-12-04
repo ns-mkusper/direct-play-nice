@@ -46,6 +46,22 @@ impl ConversionParams<'_> {
     }
 }
 
+fn preserve_audio_name_for_mp4(metadata: Option<AVDictionary>) -> Option<AVDictionary> {
+    let mut metadata = metadata?;
+    let name = if metadata.get(cstr::cstr!("title"), None, 0).is_none() {
+        metadata
+            .get(cstr::cstr!("name"), None, 0)
+            .map(|entry| entry.value().to_owned())
+            .filter(|name| !name.as_bytes().is_empty())
+    } else {
+        None
+    };
+    if let Some(name) = name {
+        metadata = metadata.set(cstr::cstr!("title"), &name, 0);
+    }
+    Some(metadata)
+}
+
 fn handle_subtitle_decoder_failure(
     policy: SubtitleFailurePolicy,
     stream_index: i32,
@@ -120,6 +136,21 @@ pub(crate) fn convert_video_file(
     } else {
         AVFormatContextOutput::create(output_file)?
     };
+    if strict_video_timing {
+        let result = unsafe {
+            ffi::av_dict_copy(
+                &mut (*output_format_context.as_mut_ptr()).metadata,
+                (*input_format_context.as_ptr()).metadata,
+                0,
+            )
+        };
+        if result < 0 {
+            bail!(
+                "copying source container metadata failed: {}",
+                av_error_to_string(result)
+            );
+        }
+    }
     let output_file = strict_output_url.unwrap_or(output_file);
 
     let mut stream_contexts: Vec<StreamProcessingContext> = Vec::new();
@@ -611,7 +642,12 @@ pub(crate) fn convert_video_file(
                 video_streams_added += 1;
             }
             ffi::AVMEDIA_TYPE_AUDIO => {
-                output_stream.set_metadata(stream.metadata().as_deref().cloned());
+                let metadata = stream.metadata().as_deref().cloned();
+                output_stream.set_metadata(if strict_video_timing {
+                    preserve_audio_name_for_mp4(metadata)
+                } else {
+                    metadata
+                });
                 let encoder = AVCodec::find_encoder(target_audio_codec).ok_or_else(|| {
                     anyhow!(
                         "Could not find {} encoder",
@@ -1226,6 +1262,52 @@ mod tests {
 
     fn available_cuda_resize_prerequisites() -> CudaResizePrerequisites {
         CudaResizePrerequisites::new(true, true, true, true, true, true, true)
+    }
+
+    #[test]
+    fn mp4_audio_name_is_used_only_when_title_is_absent() {
+        let name = CString::new("Muzyka żółć").unwrap();
+        let dict = AVDictionary::new(cstr::cstr!("name"), &name, 0).set(
+            cstr::cstr!("handler_name"),
+            cstr::cstr!("SoundHandler"),
+            0,
+        );
+        let result = preserve_audio_name_for_mp4(Some(dict)).unwrap();
+        assert_eq!(
+            result.get(cstr::cstr!("title"), None, 0).unwrap().value(),
+            name.as_c_str()
+        );
+        assert_eq!(
+            result.get(cstr::cstr!("name"), None, 0).unwrap().value(),
+            name.as_c_str()
+        );
+        assert_eq!(
+            result
+                .get(cstr::cstr!("handler_name"), None, 0)
+                .unwrap()
+                .value(),
+            cstr::cstr!("SoundHandler")
+        );
+        let existing = AVDictionary::new(cstr::cstr!("name"), &name, 0).set(
+            cstr::cstr!("title"),
+            cstr::cstr!("Other"),
+            0,
+        );
+        let result = preserve_audio_name_for_mp4(Some(existing)).unwrap();
+        assert_eq!(
+            result.get(cstr::cstr!("title"), None, 0).unwrap().value(),
+            cstr::cstr!("Other")
+        );
+        assert_eq!(
+            result.get(cstr::cstr!("name"), None, 0).unwrap().value(),
+            name.as_c_str()
+        );
+        let empty = AVDictionary::new(cstr::cstr!("name"), cstr::cstr!(""), 0);
+        assert!(preserve_audio_name_for_mp4(Some(empty))
+            .unwrap()
+            .get(cstr::cstr!("title"), None, 0)
+            .is_none());
+        assert!(preserve_audio_name_for_mp4(None).is_none());
     }
 
     #[test]
