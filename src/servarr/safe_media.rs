@@ -588,7 +588,11 @@ fn payloads_in_process(path: &Path) -> Result<Value> {
                 bail!("invalid audio/subtitle packet time base");
             }
             let mut hash = Sha256::new();
-            hash.update(b"DPN audio/subtitle packets v1\0");
+            if cp.codec_type == ffi::AVMEDIA_TYPE_AUDIO {
+                hashes.push(Some(PayloadHash { hash, count: 0, is_audio: true }));
+                continue;
+            }
+            hash.update(b"DPN subtitle packets v1\0");
             for value in [
                 cp.codec_type as i64,
                 cp.codec_id as i64,
@@ -627,20 +631,6 @@ fn payloads_in_process(path: &Path) -> Result<Value> {
                 stream_raw.nb_frames,
             ] {
                 hash.update(value.to_le_bytes());
-            }
-            if cp.codec_type == ffi::AVMEDIA_TYPE_AUDIO {
-                let mut layout = [0 as libc::c_char; 256];
-                let size = unsafe {
-                    ffi::av_channel_layout_describe(
-                        &cp.ch_layout,
-                        layout.as_mut_ptr(),
-                        layout.len(),
-                    )
-                };
-                if size < 0 || size as usize >= layout.len() {
-                    bail!("invalid audio channel layout");
-                }
-                hash_bytes(&mut hash, layout.as_ptr().cast(), size as usize)?;
             }
             let extra_size =
                 usize::try_from(cp.extradata_size).context("invalid codec extradata size")?;
@@ -683,14 +673,16 @@ fn payloads_in_process(path: &Path) -> Result<Value> {
             }
             let size =
                 usize::try_from(packet.size).context("invalid audio/subtitle packet size")?;
-            if size == 0 {
+            if size == 0 || packet.data.is_null() {
                 bail!("empty audio/subtitle packet");
             }
-            for value in [packet.pts, packet.dts, packet.duration, packet.flags as i64,
-                packet.time_base.num as i64, packet.time_base.den as i64] {
-                hash.hash.update(value.to_le_bytes());
+            if !hash.is_audio {
+                for value in [packet.pts, packet.dts, packet.duration, packet.flags as i64,
+                    packet.time_base.num as i64, packet.time_base.den as i64] {
+                    hash.hash.update(value.to_le_bytes());
+                }
+                hash_bytes(&mut hash.hash, packet.data, size)?;
             }
-            hash_bytes(&mut hash.hash, packet.data, size)?;
             hash_packet_side_data(&mut hash.hash, packet.side_data, packet.side_data_elems, hash.is_audio)?;
             hash.count = hash.count.checked_add(1).context("packet count overflow")?;
         }
@@ -700,9 +692,14 @@ fn payloads_in_process(path: &Path) -> Result<Value> {
                 if hash.count == 0 {
                     bail!("audio/subtitle stream has no comparable packets");
                 }
-                result.push(
-                    json!({"count": hash.count, "sha256": format!("{:x}", hash.hash.finalize())}),
-                );
+                if hash.is_audio {
+                    // Audio content is intentionally not compared under the decoded-property policy.
+                    result.push(Value::Null);
+                } else {
+                    result.push(
+                        json!({"count": hash.count, "sha256": format!("{:x}", hash.hash.finalize())}),
+                    );
+                }
             } else {
                 result.push(Value::Null);
             }
@@ -716,9 +713,51 @@ fn payloads_in_process(path: &Path) -> Result<Value> {
     .context("inspecting audio/subtitle payloads and video packet timing")
 }
 
+struct AudioProperties {
+    channels: i32,
+    sample_rate: i32,
+    samples: u64,
+    time_base: ffi::AVRational,
+    start_ns: Option<i128>,
+    last_pts_ns: Option<i128>,
+    end_ns: Option<i128>,
+}
+
+impl AudioProperties {
+    fn add_timing(&mut self, pts: i64, samples: i32, rate: i32) -> Result<()> {
+        let base = self.time_base;
+        if pts == ffi::AV_NOPTS_VALUE || base.num <= 0 || base.den <= 0 {
+            bail!("decoded audio presentation timing is unavailable");
+        }
+        // A coarser clock cannot demonstrate continuity to the tolerance below.
+        let tick_ns = (i128::from(base.num) * 1_000_000_000 + i128::from(base.den) - 1)
+            / i128::from(base.den);
+        if tick_ns > 5_000_000 {
+            bail!("decoded audio time base is too coarse");
+        }
+        let pts_ns = i128::from(pts) * i128::from(base.num) * 1_000_000_000 / i128::from(base.den);
+        if let (Some(previous_pts), Some(previous_end)) = (self.last_pts_ns, self.end_ns) {
+            let tolerance = 2_000_000_i128.max(tick_ns * 2);
+            let expected = self.start_ns.context("missing decoded audio start")?
+                + i128::from(self.samples) * 1_000_000_000 / i128::from(rate);
+            if pts_ns <= previous_pts
+                || (pts_ns - previous_end).abs() > tolerance
+                || (pts_ns - expected).abs() > tolerance
+            {
+                bail!("decoded audio presentation timeline has a gap, overlap, drift or reordered frame");
+            }
+        }
+        self.start_ns.get_or_insert(pts_ns);
+        self.last_pts_ns = Some(pts_ns);
+        self.end_ns = Some(pts_ns + i128::from(samples) * 1_000_000_000 / i128::from(rate));
+        Ok(())
+    }
+}
+
 struct Decoder {
     context: AVCodecContext,
     frames: usize,
+    audio: Option<AudioProperties>,
 }
 
 fn drain(decoder: &mut Decoder) -> Result<(bool, bool)> {
@@ -731,6 +770,27 @@ fn drain(decoder: &mut Decoder) -> Result<(bool, bool)> {
                 {
                     bail!("decoder produced a corrupt frame");
                 }
+                if let Some(audio) = &mut decoder.audio {
+                    if frame.ch_layout.nb_channels <= 0
+                        || frame.sample_rate <= 0
+                        || frame.nb_samples <= 0
+                    {
+                        bail!("decoded audio properties are unavailable");
+                    }
+                    if audio.samples == 0 {
+                        audio.channels = frame.ch_layout.nb_channels;
+                        audio.sample_rate = frame.sample_rate;
+                    } else if audio.channels != frame.ch_layout.nb_channels
+                        || audio.sample_rate != frame.sample_rate
+                    {
+                        bail!("decoded audio properties changed within a stream");
+                    }
+                    audio.add_timing(frame.pts, frame.nb_samples, frame.sample_rate)?;
+                    audio.samples = audio
+                        .samples
+                        .checked_add(frame.nb_samples as u64)
+                        .context("decoded audio sample count overflow")?;
+                }
                 decoder.frames += 1;
                 progressed = true;
             }
@@ -742,13 +802,14 @@ fn drain(decoder: &mut Decoder) -> Result<(bool, bool)> {
     }
 }
 
-fn decode_in_process(path: &Path) -> Result<()> {
+fn decode_in_process(path: &Path, audio_only: bool) -> Result<Value> {
     checked(|| {
-        let mut input = open(path)?;
+        let mut input = open_with_packet_timing(path, true)?;
         let mut decoders: Vec<Option<Decoder>> = Vec::new();
         for stream in input.streams() {
             let cp = stream.codecpar();
-            if cp.codec_type != ffi::AVMEDIA_TYPE_VIDEO && cp.codec_type != ffi::AVMEDIA_TYPE_AUDIO
+            if cp.codec_type != ffi::AVMEDIA_TYPE_AUDIO
+                && (audio_only || cp.codec_type != ffi::AVMEDIA_TYPE_VIDEO)
             {
                 decoders.push(None);
                 continue;
@@ -766,9 +827,13 @@ fn decode_in_process(path: &Path) -> Result<()> {
                 (*context.as_mut_ptr()).err_recognition |= ffi::AV_EF_EXPLODE as i32;
             }
             context.open(None)?;
-            decoders.push(Some(Decoder { context, frames: 0 }));
+            let audio = (cp.codec_type == ffi::AVMEDIA_TYPE_AUDIO).then_some(AudioProperties {
+                channels: 0, sample_rate: 0, samples: 0, time_base: stream.time_base,
+                start_ns: None, last_pts_ns: None, end_ns: None,
+            });
+            decoders.push(Some(Decoder { context, frames: 0, audio }));
         }
-        if decoders.iter().all(Option::is_none) {
+        if !audio_only && decoders.iter().all(Option::is_none) {
             bail!("no audio or video streams to decode");
         }
         while let Some(packet) = input.read_packet()? {
@@ -819,7 +884,13 @@ fn decode_in_process(path: &Path) -> Result<()> {
                 bail!("audio or video stream produced no frames");
             }
         }
-        Ok(())
+        let result: Vec<Value> = decoders.into_iter().map(|decoder| Ok(match decoder.and_then(|decoder| decoder.audio) {
+            Some(audio) => json!({"channels": audio.channels, "sample_rate": audio.sample_rate, "samples": audio.samples,
+                "start_ns": audio.start_ns.context("missing decoded audio start")?.to_string(),
+                "end_ns": audio.end_ns.context("missing decoded audio end")?.to_string()}),
+            None => Value::Null,
+        })).collect::<Result<_>>()?;
+        Ok(Value::Array(result))
     })
     .context("strict full video/audio decode failed")
 }
@@ -835,9 +906,11 @@ fn inspect_in_process(operation: &str, path: &Path) -> Result<Value> {
         "probe" => probe_in_process(path),
         "payloads" => payloads_in_process(path),
         "decode" => {
-            decode_in_process(path)?;
+            decode_in_process(path, false)?;
             Ok(Value::Null)
         }
+        "audio_evidence" => decode_in_process(path, true),
+        "candidate_evidence" => decode_in_process(path, false),
         _ => bail!("invalid internal media inspection operation"),
     }
 }
@@ -913,6 +986,15 @@ pub(super) fn audio_subtitle_payloads(path: &Path) -> Result<Value> {
         .clone())
 }
 
+pub(super) fn source_audio_properties(path: &Path) -> Result<Value> {
+    inspect("audio_evidence", path)
+}
+
+pub(super) fn candidate_audio_properties(path: &Path) -> Result<Value> {
+    inspect("candidate_evidence", path)
+}
+
+#[cfg(test)]
 pub(super) fn decode_video_and_audio(path: &Path) -> Result<()> {
     if inspect("decode", path)? != Value::Null {
         bail!("invalid decode response");
@@ -950,6 +1032,33 @@ mod tests {
             data.write_bytes(0, size);
         }
         data
+    }
+
+    #[test]
+    fn audio_timeline_rejects_missing_reordered_and_drifting_timestamps() {
+        let make = || AudioProperties {
+            channels: 1,
+            sample_rate: 48000,
+            samples: 0,
+            time_base: ffi::AVRational { num: 1, den: 1000 },
+            start_ns: None,
+            last_pts_ns: None,
+            end_ns: None,
+        };
+        assert!(make().add_timing(ffi::AV_NOPTS_VALUE, 480, 48000).is_err());
+        let mut coarse = make();
+        coarse.time_base = ffi::AVRational { num: 1, den: 100 };
+        assert!(coarse.add_timing(0, 480, 48000).is_err());
+        let mut timeline = make();
+        timeline.add_timing(0, 480, 48000).unwrap();
+        timeline.samples += 480;
+        assert!(timeline.add_timing(0, 480, 48000).is_err());
+        assert!(timeline.add_timing(510, 480, 48000).is_err());
+        timeline.add_timing(11, 480, 48000).unwrap();
+        timeline.samples += 480;
+        timeline.add_timing(22, 480, 48000).unwrap();
+        timeline.samples += 480;
+        assert!(timeline.add_timing(33, 480, 48000).is_err());
     }
 
     #[test]
