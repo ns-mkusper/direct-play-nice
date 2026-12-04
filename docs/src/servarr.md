@@ -137,9 +137,9 @@ DPN rejects existing staging or output files. It creates the staging file
 exclusively without following symlinks, then gives FFmpeg a path to the open file
 descriptor. Before promotion, it checks that the staging path still names that
 file. This requires a usable `/proc/self/fd` on Linux. DPN also compares the
-container metadata, streams, and chapters. It fully decodes every source audio
-stream and every candidate audio and video stream with single-threaded linked
-FFmpeg decoders. It rejects decoder errors, corrupt frames, and error-level
+container metadata, streams, and chapters. It fully decodes every source and
+candidate audio and video stream with single-threaded linked FFmpeg decoders.
+It rejects decoder errors, corrupt frames, and error-level
 FFmpeg messages. For audio, it compares track metadata, language, channel count
 and decoded duration within 100 milliseconds. It also checks decoded audio
 presentation times throughout each track. Each track must have continuous,
@@ -178,14 +178,19 @@ field, DPN uses a valid `DURATION` tag only when the start time is near zero. It
 rejects missing or ambiguous timing. Container-level comparisons allow 100
 milliseconds for muxing precision. Each video stream's reported start time must
 match exactly. DPN also compares a SHA-256 fingerprint of every demuxed video
-packet's presentation timestamp, duration and flags, in packet order. It disables
-FFmpeg's generic timestamp fill-in and packet parsing for this scan, then
-normalizes the reported times to exact fractions. Missing or repeated timestamps,
-nonpositive durations, discarded packets, and packet side data hold the job.
-DPN holds a file with more than 2,000,000 video packets across all streams to
-bound memory use. Demuxers may still derive timestamps; matching packet timing
-does not prove that decoded frames stay in sync throughout the file. Subtitle
-packet timing must also match exactly.
+packet's presentation timestamp and flags, in packet order. For each packet, it
+compares durations within the sum of the source and output time-base ticks. A
+video time-base tick larger than five milliseconds is held. The decoded frame
+count must match the packet count in each stream, and both files must have the
+same count and decoded frame presentation timestamps. DPN disables FFmpeg's
+generic timestamp fill-in and packet parsing
+for the packet scan, then normalizes timestamps to exact fractions. Missing or
+repeated timestamps, nonpositive durations, discarded packets, and packet side
+data hold the job. DPN holds a file with more than 2,000,000 video packets
+across all streams to bound memory use. Demuxers may still derive timestamps;
+matching packet timing and frame timestamps does not prove that decoded frame
+content is equivalent or that playback stays in sync. Subtitle packet timing
+must also match exactly.
 
 A failed verification may leave a staging file and block a later run. DPN does
 not automatically remove it: even with an exclusively created file, a

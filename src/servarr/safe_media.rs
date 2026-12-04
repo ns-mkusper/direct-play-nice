@@ -450,6 +450,7 @@ struct VideoTiming {
     base: ffi::AVRational,
     seen: HashSet<i64>,
     minimum: Option<i64>,
+    durations: Vec<i64>,
 }
 
 const MAX_VIDEO_PACKETS: usize = 2_000_000;
@@ -477,6 +478,7 @@ impl VideoTiming {
             base,
             seen: HashSet::new(),
             minimum: None,
+            durations: Vec::new(),
         })
     }
 
@@ -500,14 +502,14 @@ impl VideoTiming {
             .context("allocating video timestamp set")?;
         self.seen.insert(pts);
         self.minimum = Some(self.minimum.map_or(pts, |value| value.min(pts)));
+        self.durations
+            .try_reserve(1)
+            .context("allocating video duration evidence")?;
+        self.durations.push(duration);
         self.hash.update(flags.to_le_bytes());
-        for (num, den) in [
-            normalized_time(pts, self.base)?,
-            normalized_time(duration, self.base)?,
-        ] {
-            self.hash.update(num.to_le_bytes());
-            self.hash.update(den.to_le_bytes());
-        }
+        let (num, den) = normalized_time(pts, self.base)?;
+        self.hash.update(num.to_le_bytes());
+        self.hash.update(den.to_le_bytes());
         Ok(())
     }
 
@@ -518,7 +520,8 @@ impl VideoTiming {
         let (num, den) = normalized_time(minimum, self.base)?;
         Ok(
             json!({"count": self.seen.len(), "sha256": format!("{:x}", self.hash.finalize()),
-            "minimum_pts": [num.to_string(), den.to_string()]}),
+            "minimum_pts": [num.to_string(), den.to_string()],
+            "time_base": [self.base.num, self.base.den], "durations": self.durations}),
         )
     }
 }
@@ -754,10 +757,30 @@ impl AudioProperties {
     }
 }
 
+struct DecodedVideoTiming {
+    base: ffi::AVRational,
+    last_pts: Option<i64>,
+    hash: Sha256,
+}
+
+impl DecodedVideoTiming {
+    fn add(&mut self, pts: i64) -> Result<()> {
+        if pts == ffi::AV_NOPTS_VALUE || self.last_pts.is_some_and(|last| pts <= last) {
+            bail!("decoded video presentation timestamps are unavailable or ambiguous");
+        }
+        let (num, den) = normalized_time(pts, self.base)?;
+        self.hash.update(num.to_le_bytes());
+        self.hash.update(den.to_le_bytes());
+        self.last_pts = Some(pts);
+        Ok(())
+    }
+}
+
 struct Decoder {
     context: AVCodecContext,
     frames: usize,
     audio: Option<AudioProperties>,
+    video: Option<DecodedVideoTiming>,
 }
 
 fn drain(decoder: &mut Decoder) -> Result<(bool, bool)> {
@@ -769,6 +792,9 @@ fn drain(decoder: &mut Decoder) -> Result<(bool, bool)> {
                     || frame.decode_error_flags != 0
                 {
                     bail!("decoder produced a corrupt frame");
+                }
+                if let Some(video) = &mut decoder.video {
+                    video.add(frame.pts)?;
                 }
                 if let Some(audio) = &mut decoder.audio {
                     if frame.ch_layout.nb_channels <= 0
@@ -831,7 +857,10 @@ fn decode_in_process(path: &Path, audio_only: bool) -> Result<Value> {
                 channels: 0, sample_rate: 0, samples: 0, time_base: stream.time_base,
                 start_ns: None, last_pts_ns: None, end_ns: None,
             });
-            decoders.push(Some(Decoder { context, frames: 0, audio }));
+            let video = (cp.codec_type == ffi::AVMEDIA_TYPE_VIDEO).then(|| DecodedVideoTiming {
+                base: stream.time_base, last_pts: None, hash: Sha256::new(),
+            });
+            decoders.push(Some(Decoder { context, frames: 0, audio, video }));
         }
         if !audio_only && decoders.iter().all(Option::is_none) {
             bail!("no audio or video streams to decode");
@@ -884,12 +913,15 @@ fn decode_in_process(path: &Path, audio_only: bool) -> Result<Value> {
                 bail!("audio or video stream produced no frames");
             }
         }
-        let result: Vec<Value> = decoders.into_iter().map(|decoder| Ok(match decoder.and_then(|decoder| decoder.audio) {
+        let result: Vec<Value> = decoders.into_iter().map(|decoder| Ok(match decoder { Some(decoder) => match decoder.audio {
             Some(audio) => json!({"channels": audio.channels, "sample_rate": audio.sample_rate, "samples": audio.samples,
                 "start_ns": audio.start_ns.context("missing decoded audio start")?.to_string(),
                 "end_ns": audio.end_ns.context("missing decoded audio end")?.to_string()}),
-            None => Value::Null,
-        })).collect::<Result<_>>()?;
+            None => match decoder.video {
+                Some(video) => json!({"video_frames": decoder.frames, "video_pts_sha256": format!("{:x}", video.hash.finalize())}),
+                None => Value::Null,
+            },
+        }, None => Value::Null })).collect::<Result<_>>()?;
         Ok(Value::Array(result))
     })
     .context("strict full video/audio decode failed")
@@ -910,6 +942,7 @@ fn inspect_in_process(operation: &str, path: &Path) -> Result<Value> {
             Ok(Value::Null)
         }
         "audio_evidence" => decode_in_process(path, true),
+        "source_evidence" => decode_in_process(path, false),
         "candidate_evidence" => decode_in_process(path, false),
         _ => bail!("invalid internal media inspection operation"),
     }
@@ -986,11 +1019,11 @@ pub(super) fn audio_subtitle_payloads(path: &Path) -> Result<Value> {
         .clone())
 }
 
-pub(super) fn source_audio_properties(path: &Path) -> Result<Value> {
-    inspect("audio_evidence", path)
+pub(super) fn source_decode_properties(path: &Path) -> Result<Value> {
+    inspect("source_evidence", path)
 }
 
-pub(super) fn candidate_audio_properties(path: &Path) -> Result<Value> {
+pub(super) fn candidate_decode_properties(path: &Path) -> Result<Value> {
     inspect("candidate_evidence", path)
 }
 
@@ -1062,6 +1095,28 @@ mod tests {
     }
 
     #[test]
+    fn decoded_video_timestamps_must_be_present_ordered_and_exact() {
+        let mut first = DecodedVideoTiming {
+            base: ffi::AVRational { num: 1, den: 1000 },
+            last_pts: None,
+            hash: Sha256::new(),
+        };
+        assert!(first.add(ffi::AV_NOPTS_VALUE).is_err());
+        first.add(0).unwrap();
+        assert!(first.add(0).is_err());
+        first.add(42).unwrap();
+        assert!(first.add(41).is_err());
+        let mut equivalent = DecodedVideoTiming {
+            base: ffi::AVRational { num: 1, den: 16000 },
+            last_pts: None,
+            hash: Sha256::new(),
+        };
+        equivalent.add(0).unwrap();
+        equivalent.add(672).unwrap();
+        assert_eq!(first.hash.finalize(), equivalent.hash.finalize());
+    }
+
+    #[test]
     fn video_packet_times_are_normalized_complete_and_fail_closed() {
         let ms = ffi::AVRational { num: 1, den: 1000 };
         let clock = ffi::AVRational { num: 1, den: 90000 };
@@ -1078,7 +1133,9 @@ mod tests {
         let mut equivalent = VideoTiming::new(clock).unwrap();
         equivalent.add(540000, 9000, 0, 0).unwrap();
         equivalent.add(558000, 9000, 0, 0).unwrap();
-        assert_eq!(first, equivalent.finish().unwrap());
+        let equivalent = equivalent.finish().unwrap();
+        assert_eq!(first["sha256"], equivalent["sha256"]);
+        assert_eq!(first["minimum_pts"], equivalent["minimum_pts"]);
         let mut later_shifted = VideoTiming::new(ms).unwrap();
         later_shifted.add(6000, 100, 0, 0).unwrap();
         later_shifted.add(6300, 100, 0, 0).unwrap();
