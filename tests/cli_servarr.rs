@@ -75,6 +75,71 @@ fn gen_direct_play_mp4(path: &Path) {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn internal_inspection_uses_linked_ffmpeg_without_path() {
+    common::ensure_ffmpeg_present();
+    let tmp = TempDir::new().unwrap();
+    let input = tmp.path().join("synthetic.mp4");
+    assert!(Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=64x64:rate=10:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=1",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            "-threads",
+            "1",
+        ])
+        .arg(&input)
+        .status()
+        .unwrap()
+        .success());
+    let inspect = |operation: &str, path: &Path| {
+        Command::new(assert_cmd::cargo::cargo_bin!("direct_play_nice"))
+            .env("PATH", "")
+            .args(["--dpn-internal-media-inspect", operation])
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    let output = inspect("probe", &input);
+    assert!(output.status.success());
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["Ok"]["streams"].as_array().unwrap().len(), 2);
+    let output = inspect("payloads", &input);
+    assert!(output.status.success());
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(response["Ok"]["audio_subtitle"][0].is_null());
+    assert!(response["Ok"]["audio_subtitle"][1].is_null());
+    assert!(response["Ok"]["video_timing"][0]["count"].as_u64().unwrap() > 0);
+    let output = inspect("candidate_evidence", &input);
+    assert!(output.status.success());
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["Ok"][1]["channels"], 1);
+    assert!(response["Ok"][1]["samples"].as_u64().unwrap() > 0);
+    let output = inspect("decode", &input);
+    assert!(output.status.success());
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response, serde_json::json!({"Ok": null}));
+    let output = inspect("decode", &tmp.path().join("missing.mp4"));
+    assert!(output.status.success());
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(response["Err"]
+        .as_str()
+        .unwrap()
+        .contains("strict full video/audio decode failed"));
+}
+
 #[test]
 fn sonarr_test_event_short_circuits() -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
@@ -503,6 +568,36 @@ fn radarr_upgrade_download_converts_and_removes_library_source(
         .args(["-f", "null", "-"])
         .status()?
         .success());
+    Ok(())
+}
+
+#[test]
+fn strict_guard_rejects_untrusted_rollback_path_before_conversion(
+) -> Result<(), Box<dyn std::error::Error>> {
+    common::ensure_ffmpeg_present();
+    let tmp = TempDir::new()?;
+    let (input, _) = common::gen_problem_input(&tmp);
+    let original = fs::read(&input)?;
+    let output = tmp.path().join("input.fixed.mp4");
+    let result = radarr_upgrade_command(&tmp, &input)
+        .arg("--servarr-strict-preservation")
+        .arg("--servarr-rollback-dir")
+        .arg(tmp.path().join("outside-allowed-root"))
+        .output()?;
+    assert!(!result.status.success());
+    let expected = if cfg!(target_os = "linux") {
+        "rollback directory"
+    } else {
+        "strict Servarr preservation is supported only on Linux"
+    };
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains(expected),
+        "expected {expected:?}; stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(fs::read(&input)?, original);
+    assert!(!output.exists());
+    assert!(!append_suffix(&input, ".direct-play-nice.bak").exists());
     Ok(())
 }
 

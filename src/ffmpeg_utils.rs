@@ -247,6 +247,14 @@ pub(crate) struct Args {
     )]
     pub(crate) servarr_output_suffix: String,
 
+    /// Trusted pre-existing rollback directory outside library discovery (Linux only).
+    #[arg(long = "servarr-rollback-dir", value_name = "DIR")]
+    pub(crate) servarr_rollback_dir: Option<PathBuf>,
+
+    /// Verify tracks and fully decode video/audio before a Servarr replacement (Linux only).
+    #[arg(long = "servarr-strict-preservation", default_value_t = false)]
+    pub(crate) servarr_strict_preservation: bool,
+
     /// Run a periodic Sonarr language audit instead of handling a single Arr download event.
     #[arg(
         long = "servarr-language-audit",
@@ -776,6 +784,7 @@ pub(crate) struct StreamProcessingContext {
     pub(crate) input_stream_index: InputStreamId,
     pub(crate) output_stream_index: OutputStreamId,
     pub(crate) media_type: ffi::AVMediaType,
+    pub(crate) strict_video_timing: bool,
     pub(crate) frame_buffer: Option<AVAudioFifo>, // TODO: Support video stream buffers too?
     pub(crate) resample_context: Option<SwrContext>,
     pub(crate) pts: AtomicI64,
