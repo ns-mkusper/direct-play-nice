@@ -128,10 +128,10 @@ fn absent(path: &Path) -> Result<()> {
 
 #[path = "safe_media.rs"]
 mod media;
-#[cfg(test)]
-use media::audio_subtitle_payloads;
 pub(crate) use media::run_internal as run_internal_media_inspection;
-use media::{decode_video_and_audio, media_payloads, probe};
+#[cfg(test)]
+use media::{audio_subtitle_payloads, decode_video_and_audio};
+use media::{candidate_audio_properties, media_payloads, probe, source_audio_properties};
 
 fn tag<'a>(stream: &'a Value, key: &str) -> Option<&'a str> {
     stream
@@ -367,6 +367,91 @@ fn exact_video_start(stream: &Value) -> Result<(i128, i128)> {
         bail!("invalid or ambiguous video start time");
     }
     Ok((i128::from(ticks) * i128::from(num), i128::from(den)))
+}
+
+fn compare_decoded_audio(
+    source: &Value,
+    candidate: &Value,
+    source_inventory: &Value,
+    candidate_inventory: &Value,
+) -> Result<()> {
+    let source = source
+        .as_array()
+        .context("missing source decoded audio evidence")?;
+    let candidate = candidate
+        .as_array()
+        .context("missing candidate decoded audio evidence")?;
+    let source_streams = source_inventory["streams"]
+        .as_array()
+        .context("missing source streams")?;
+    let candidate_streams = candidate_inventory["streams"]
+        .as_array()
+        .context("missing candidate streams")?;
+    if source.len() != source_streams.len()
+        || candidate.len() != candidate_streams.len()
+        || source.len() != candidate.len()
+    {
+        bail!("decoded audio stream inventory is incomplete");
+    }
+    for index in 0..source.len() {
+        if source_streams[index]["codec_type"].as_str() != Some("audio") {
+            if !source[index].is_null() || !candidate[index].is_null() {
+                bail!("unexpected decoded audio stream");
+            }
+            continue;
+        }
+        if candidate_streams[index]["codec_type"].as_str() != Some("audio") {
+            bail!("decoded audio stream position changed");
+        }
+        let values = |value: &Value, stream: &Value| -> Result<(i128, i128)> {
+            let channels = value["channels"]
+                .as_u64()
+                .filter(|&n| n > 0)
+                .context("missing decoded audio channels")?;
+            let rate = value["sample_rate"]
+                .as_u64()
+                .filter(|&n| n > 0 && n <= i32::MAX as u64)
+                .context("missing decoded audio sample rate")?;
+            let samples = value["samples"]
+                .as_u64()
+                .filter(|&n| n > 0)
+                .context("missing decoded audio samples")?;
+            if stream["channels"].as_u64() != Some(channels) {
+                bail!("decoded audio channel count disagrees with stream metadata");
+            }
+            Ok((i128::from(samples), i128::from(rate)))
+        };
+        let (source_samples, source_rate) = values(&source[index], &source_streams[index])?;
+        let (candidate_samples, candidate_rate) =
+            values(&candidate[index], &candidate_streams[index])?;
+        if source[index]["channels"] != candidate[index]["channels"] {
+            bail!("decoded audio channel count changed");
+        }
+        for key in ["start_ns", "end_ns"] {
+            let timestamp = |value: &Value| -> Result<i128> {
+                value[key]
+                    .as_str()
+                    .context("missing decoded audio timeline")?
+                    .parse()
+                    .context("invalid decoded audio timeline")
+            };
+            let original = timestamp(&source[index])?;
+            let converted = timestamp(&candidate[index])?;
+            let tolerance = if key == "start_ns" {
+                20_000_000
+            } else {
+                30_000_000
+            };
+            if (original - converted).abs() > tolerance {
+                bail!("decoded audio presentation timeline changed ({key}: {original} ns vs {converted} ns)");
+            }
+        }
+        let delta = (source_samples * candidate_rate - candidate_samples * source_rate).abs();
+        if delta * 10 > source_rate * candidate_rate {
+            bail!("decoded audio duration changed by more than 100 ms");
+        }
+    }
+    Ok(())
 }
 
 fn compare_inventory(source: &Value, candidate: &Value) -> Result<()> {
@@ -610,8 +695,10 @@ pub(crate) struct Guard {
     hash: [u8; 32],
     inventory: Value,
     payloads: Value,
+    audio_properties: Value,
     metadata: FileMetadata,
     rollback_uid: u32,
+    staging: Option<File>,
 }
 
 impl Guard {
@@ -679,6 +766,7 @@ impl Guard {
         // Comparing an inventory with itself also rejects unsupported and ambiguous tracks.
         compare_inventory(&inventory, &inventory)?;
         let payloads = media_payloads(&plan.input_path)?;
+        let audio_properties = source_audio_properties(&plan.input_path)?;
         if digest(&mut source)? != initial_hash
             || identity(&source.metadata()?) != source_id
             || identity(&fs::symlink_metadata(&plan.input_path)?) != source_id
@@ -778,9 +866,57 @@ impl Guard {
             hash: source_hash,
             inventory,
             payloads,
+            audio_properties,
             metadata: source_metadata,
             rollback_uid,
+            staging: None,
         })
+    }
+
+    pub(crate) fn create_staging(&mut self, plan: &ReplacePlan) -> Result<CString> {
+        if self.staging.is_some() {
+            bail!("strict staging was already created");
+        }
+        if plan.temp_output_path.parent() != self.source_path.parent() {
+            bail!("strict staging must share the source directory");
+        }
+        let name = CString::new(
+            plan.temp_output_path
+                .file_name()
+                .context("staging has no filename")?
+                .as_bytes(),
+        )?;
+        let fd = unsafe {
+            libc::openat(
+                self.source_dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_RDWR | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "exclusively creating strict staging {:?}",
+                    plan.temp_output_path
+                )
+            });
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        let url = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+        self.staging = Some(file);
+        Ok(url)
+    }
+
+    #[cfg(test)]
+    fn finish_fixture(mut self, plan: &ReplacePlan) -> Result<PathBuf> {
+        self.staging = Some(
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&plan.temp_output_path)?,
+        );
+        self.finish(plan)
     }
 
     pub(crate) fn finish(self, plan: &ReplacePlan) -> Result<PathBuf> {
@@ -793,24 +929,40 @@ impl Guard {
     }
 
     fn finish_inner(mut self, plan: &ReplacePlan) -> Result<PathBuf> {
+        let staging = self
+            .staging
+            .as_ref()
+            .context("strict staging was not exclusively created")?;
+        let pinned = staging.metadata()?;
         let mut candidate = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&plan.temp_output_path)?;
+        let metadata = candidate.metadata()?;
+        if metadata.dev() != pinned.dev() || metadata.ino() != pinned.ino() {
+            bail!("strict staging identity changed before verification");
+        }
         check_filesystem(&candidate)?;
         if !candidate.metadata()?.is_file() {
             bail!("candidate is not a regular file");
         }
         let candidate_id = identity(&candidate.metadata()?);
         let candidate_hash = digest(&mut candidate)?;
-        compare_inventory(&self.inventory, &probe(&plan.temp_output_path)?)?;
-        decode_video_and_audio(&plan.temp_output_path)?;
+        let candidate_inventory = probe(&plan.temp_output_path)?;
+        compare_inventory(&self.inventory, &candidate_inventory)?;
+        let candidate_audio = candidate_audio_properties(&plan.temp_output_path)?;
+        compare_decoded_audio(
+            &self.audio_properties,
+            &candidate_audio,
+            &self.inventory,
+            &candidate_inventory,
+        )?;
         let candidate_payloads = media_payloads(&plan.temp_output_path)?;
         for (field, message) in [
             ("video_timing", "video packet presentation timing changed"),
             (
                 "audio_subtitle",
-                "audio/subtitle packet content, codec parameters or timing changed",
+                "subtitle packet content, codec parameters or timing changed",
             ),
         ] {
             let original = self
@@ -954,6 +1106,32 @@ mod tests {
         Some((root, plan, rollback))
     }
 
+    fn synthetic_audio_packets(path: &Path) -> Value {
+        let output = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-fflags",
+                "+nofillin+noparse",
+                "-select_streams",
+                "a:0",
+                "-show_packets",
+                "-show_data_hash",
+                "sha256",
+                "-show_entries",
+                "packet=pts,dts,duration,size,flags,data_hash",
+                "-of",
+                "json",
+            ])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(!result["packets"].as_array().unwrap().is_empty());
+        result["packets"].clone()
+    }
+
     fn inventory() -> Value {
         serde_json::json!({"streams": [
             {"codec_type": "video", "codec_name": "h264", "disposition": {"default": 1, "forced": 0, "attached_pic": 0}, "start_time": "0", "start_time_exact": [0, 1, 1000], "duration": "1"},
@@ -1022,6 +1200,37 @@ mod tests {
             assert!(compare_inventory(&source, &changed).is_err());
             assert!(compare_inventory(&changed, &changed).is_err());
         }
+    }
+
+    #[test]
+    fn decoded_audio_properties_require_matching_channels_and_duration() {
+        let source = inventory();
+        let input = serde_json::json!([null, {"channels": 2, "sample_rate": 48000, "samples": 96000, "start_ns": "0", "end_ns": "2000000000"}, null]);
+        let mut output = serde_json::json!([null, {"channels": 2, "sample_rate": 44100, "samples": 88200, "start_ns": "0", "end_ns": "2000000000"}, null]);
+        compare_decoded_audio(&input, &output, &source, &source).unwrap();
+        output[1]["samples"] = 92610.into();
+        compare_decoded_audio(&input, &output, &source, &source).unwrap();
+        output[1]["samples"] = 92611.into();
+        assert!(format!(
+            "{:#}",
+            compare_decoded_audio(&input, &output, &source, &source).unwrap_err()
+        )
+        .contains("duration changed"));
+        output[1]["samples"] = 88200.into();
+        output[1]["channels"] = 1.into();
+        assert!(compare_decoded_audio(&input, &output, &source, &source).is_err());
+        output[1] = Value::Null;
+        assert!(compare_decoded_audio(&input, &output, &source, &source).is_err());
+        let mut mismatched = source.clone();
+        mismatched["streams"][1]["tags"]["language"] = "deu".into();
+        assert!(compare_inventory(&source, &mismatched).is_err());
+        let mut mismatched = source.clone();
+        mismatched["streams"][1]["channels"] = 1.into();
+        assert!(compare_inventory(&source, &mismatched).is_err());
+        let mut mismatched = source.clone();
+        mismatched["streams"].as_array_mut().unwrap().remove(1);
+        mismatched["format"]["nb_streams"] = 2.into();
+        assert!(compare_inventory(&source, &mismatched).is_err());
     }
 
     #[test]
@@ -1327,12 +1536,12 @@ mod tests {
                 "drop" => drop(guard),
                 "failed_finish" => {
                     fs::write(&plan.temp_output_path, b"invalid synthetic media").unwrap();
-                    assert!(guard.finish(&plan).is_err());
+                    assert!(guard.finish_fixture(&plan).is_err());
                     assert_eq!(fs::read(&plan.input_path).unwrap(), original);
                 }
                 "successful_finish" => {
                     fs::copy(&plan.input_path, &plan.temp_output_path).unwrap();
-                    guard.finish(&plan).unwrap();
+                    guard.finish_fixture(&plan).unwrap();
                     assert_eq!(fs::read(&plan.input_path).unwrap(), original);
                 }
                 _ => unreachable!(),
@@ -1455,6 +1664,10 @@ mod tests {
             let dst = media_payloads(&candidate).unwrap();
             assert_eq!(src["audio_subtitle"], dst["audio_subtitle"]);
             assert_eq!(
+                synthetic_audio_packets(&source),
+                synthetic_audio_packets(&candidate)
+            );
+            assert_eq!(
                 src["video_timing"][0]["minimum_pts"],
                 serde_json::json!(["6", "1"])
             );
@@ -1482,11 +1695,13 @@ mod tests {
             let guard = Guard::start_under(&plan, &rollback, root.path()).unwrap();
             fs::copy(&candidate, &plan.temp_output_path).unwrap();
             if case == "identical" {
-                guard.finish(&plan).expect("identical packet timestamps");
+                guard
+                    .finish_fixture(&plan)
+                    .expect("identical packet timestamps");
                 assert_eq!(fs::read(&plan.final_output_path).unwrap(), original);
                 assert!(!plan.input_path.exists());
             } else {
-                let error = guard.finish(&plan).unwrap_err();
+                let error = guard.finish_fixture(&plan).unwrap_err();
                 assert!(
                     format!("{error:#}").contains("video packet presentation timing changed"),
                     "{case}: {error:#}"
@@ -1576,6 +1791,10 @@ mod tests {
                 audio_subtitle_payloads(source).unwrap(),
                 audio_subtitle_payloads(&candidate).unwrap()
             );
+            assert_eq!(
+                synthetic_audio_packets(source),
+                synthetic_audio_packets(&candidate)
+            );
             let (src_num, src_den) = exact_video_start(&src["streams"][0]).unwrap();
             let (dst_num, dst_den) = exact_video_start(&dst["streams"][0]).unwrap();
             if shifted {
@@ -1597,7 +1816,7 @@ mod tests {
             let guard = Guard::start_under(&plan, &rollback, root.path()).unwrap();
             fs::copy(&candidate, &plan.temp_output_path).unwrap();
             if shifted {
-                let error = guard.finish(&plan).unwrap_err();
+                let error = guard.finish_fixture(&plan).unwrap_err();
                 assert!(format!("{error:#}").contains("video start time changed"));
                 assert_eq!(fs::read(&plan.input_path).unwrap(), original);
                 assert!(!plan.final_output_path.exists());
@@ -1606,7 +1825,9 @@ mod tests {
                     fs::read(&candidate).unwrap()
                 );
             } else {
-                guard.finish(&plan).expect("unchanged start and audio");
+                guard
+                    .finish_fixture(&plan)
+                    .expect("unchanged start and audio");
                 assert_eq!(fs::read(&plan.final_output_path).unwrap(), original);
                 assert!(!plan.input_path.exists());
             }
@@ -1620,76 +1841,110 @@ mod tests {
     }
 
     #[test]
-    fn changed_audio_or_subtitle_payload_is_held_even_with_matching_inventory() {
-        for case in ["identical", "audio", "cue", "timing", "title", "forced"] {
+    fn audio_reencode_is_allowed_but_subtitle_changes_are_held() {
+        for case in [
+            "identical",
+            "audio",
+            "cue",
+            "timing",
+            "title",
+            "forced",
+            "channels",
+            "language",
+            "count",
+            "duration",
+        ] {
             let Some((root, mut plan, rollback)) = fixture() else {
                 return;
             };
-            let make =
-                |output: &Path, tone: u32, cue: &str, title: &str, forced: bool, shifted: bool| {
-                    let subtitle = root.path().join(format!("{tone}-{title}-{forced}.srt"));
-                    fs::write(
-                        &subtitle,
-                        format!(
-                            "1\n{}\n{cue}\n",
-                            if shifted {
-                                "00:00:00,150 --> 00:00:01,050"
-                            } else {
-                                "00:00:00,100 --> 00:00:01,000"
-                            }
+            let make = |output: &Path,
+                        tone: u32,
+                        cue: &str,
+                        title: &str,
+                        forced: bool,
+                        shifted: bool,
+                        variant: &str| {
+                let subtitle = root.path().join(format!("{tone}-{title}-{forced}.srt"));
+                fs::write(
+                    &subtitle,
+                    format!(
+                        "1\n{}\n{cue}\n",
+                        if shifted {
+                            "00:00:00,150 --> 00:00:01,050"
+                        } else {
+                            "00:00:00,100 --> 00:00:01,000"
+                        }
+                    ),
+                )
+                .unwrap();
+                let mut command = Command::new("ffmpeg");
+                command
+                    .args([
+                        "-v",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "color=size=64x64:rate=10:duration=2",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        &format!(
+                            "sine=frequency={tone}:duration={}",
+                            if variant == "duration" { "1.5" } else { "2" }
                         ),
-                    )
-                    .unwrap();
-                    assert!(Command::new("ffmpeg")
-                        .args([
-                            "-v",
-                            "error",
-                            "-f",
-                            "lavfi",
-                            "-i",
-                            "color=size=64x64:rate=10:duration=2",
-                            "-f",
-                            "lavfi",
-                            "-i",
-                            &format!("sine=frequency={tone}:duration=2"),
-                            "-i"
-                        ])
-                        .arg(&subtitle)
-                        .args([
-                            "-map",
-                            "0:v",
-                            "-map",
-                            "1:a",
-                            "-map",
-                            "2:s",
-                            "-c:v",
-                            "mpeg4",
-                            "-c:a",
-                            "aac",
-                            "-b:a",
-                            "96k",
-                            "-c:s",
-                            "srt",
-                            "-threads",
-                            "1",
-                            "-metadata:s:a:0",
-                            "language=eng",
-                            "-metadata:s:a:0",
-                            "title=Main audio",
-                            "-metadata:s:s:0",
-                            "language=eng",
-                            "-metadata:s:s:0"
-                        ])
-                        .arg(format!("title={title}"))
-                        .args(["-disposition:s:0", if forced { "forced" } else { "0" }])
-                        .arg(output)
-                        .status()
-                        .unwrap()
-                        .success());
-                };
+                        "-i",
+                    ])
+                    .arg(&subtitle)
+                    .args([
+                        "-map",
+                        "0:v",
+                        "-map",
+                        "1:a",
+                        "-map",
+                        "2:s",
+                        "-c:v",
+                        "mpeg4",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "96k",
+                        "-c:s",
+                        "srt",
+                        "-threads",
+                        "1",
+                        "-metadata:s:a:0",
+                        if variant == "language" {
+                            "language=deu"
+                        } else {
+                            "language=eng"
+                        },
+                        "-metadata:s:a:0",
+                        "title=Main audio",
+                        "-metadata:s:s:0",
+                        "language=eng",
+                        "-metadata:s:s:0",
+                    ])
+                    .arg(format!("title={title}"))
+                    .args(["-disposition:s:0", if forced { "forced" } else { "0" }]);
+                if variant == "channels" {
+                    command.args(["-ac", "2"]);
+                }
+                if variant == "count" {
+                    command.args([
+                        "-map",
+                        "1:a",
+                        "-metadata:s:a:1",
+                        "language=deu",
+                        "-metadata:s:a:1",
+                        "title=Second audio",
+                    ]);
+                }
+                assert!(command.arg(output).status().unwrap().success());
+            };
             let source = root.path().join("source.mkv");
             let candidate = root.path().join("candidate.mkv");
-            make(&source, 400, "Alpha cue", "Signs", true, false);
+            make(&source, 400, "Alpha cue", "Signs", true, false, "source");
             if case == "identical" {
                 fs::copy(&source, &candidate).unwrap();
             } else {
@@ -1704,6 +1959,7 @@ mod tests {
                     if case == "title" { "Other" } else { "Signs" },
                     case != "forced",
                     case == "timing",
+                    case,
                 );
             }
             let source_inventory = probe(&source).unwrap();
@@ -1717,7 +1973,12 @@ mod tests {
                 match case {
                     "identical" => assert_eq!(source_payload, candidate_payload),
                     "audio" => {
-                        assert_ne!(source_payload[1], candidate_payload[1]);
+                        assert_ne!(
+                            synthetic_audio_packets(&source),
+                            synthetic_audio_packets(&candidate)
+                        );
+                        assert!(source_payload[1].is_null());
+                        assert_eq!(source_payload[1], candidate_payload[1]);
                         assert_eq!(source_payload[2], candidate_payload[2]);
                     }
                     "cue" | "timing" => {
@@ -1728,10 +1989,12 @@ mod tests {
                 }
             } else {
                 let error = compare_inventory(&source_inventory, &candidate_inventory).unwrap_err();
-                assert!(
-                    format!("{error:#}").contains("media stream metadata"),
-                    "{case}: {error:#}"
-                );
+                let expected = match case {
+                    "count" => "stream count changed",
+                    "duration" => "duration changed",
+                    _ => "media stream metadata",
+                };
+                assert!(format!("{error:#}").contains(expected), "{case}: {error:#}");
             }
             fs::copy(&source, &plan.input_path).unwrap();
             let original = fs::read(&plan.input_path).unwrap();
@@ -1739,24 +2002,29 @@ mod tests {
             plan.temp_output_path = crate::staging::path_for(&plan.final_output_path, "tmp");
             let guard = Guard::start_under(&plan, &rollback, root.path()).unwrap();
             fs::copy(&candidate, &plan.temp_output_path).unwrap();
-            if case == "identical" {
+            if matches!(case, "identical" | "audio") {
                 guard
-                    .finish(&plan)
-                    .expect("identical audio and subtitle streams");
+                    .finish_fixture(&plan)
+                    .expect("compatible audio with identical subtitle streams");
                 assert!(!plan.input_path.exists());
-                assert_eq!(fs::read(&plan.final_output_path).unwrap(), original);
+                assert_eq!(
+                    fs::read(&plan.final_output_path).unwrap(),
+                    fs::read(&candidate).unwrap()
+                );
             } else {
-                let error = guard.finish(&plan).unwrap_err();
-                if matches!(case, "audio" | "cue" | "timing") {
+                let error = guard.finish_fixture(&plan).unwrap_err();
+                if matches!(case, "cue" | "timing") {
                     assert!(
-                        format!("{error:#}").contains("audio/subtitle packet content"),
+                        format!("{error:#}").contains("subtitle packet content"),
                         "{case}: {error:#}"
                     );
                 } else {
-                    assert!(
-                        format!("{error:#}").contains("media stream metadata"),
-                        "{case}: {error:#}"
-                    );
+                    let expected = match case {
+                        "count" => "stream count changed",
+                        "duration" => "duration changed",
+                        _ => "media stream metadata",
+                    };
+                    assert!(format!("{error:#}").contains(expected), "{case}: {error:#}");
                 }
                 assert_eq!(fs::read(&plan.input_path).unwrap(), original);
                 assert_eq!(
@@ -1775,20 +2043,164 @@ mod tests {
     }
 
     #[test]
+    fn middle_audio_packet_timestamp_shift_is_held() {
+        let Some((root, mut plan, rollback)) = fixture() else {
+            return;
+        };
+        let source = root.path().join("timeline.mkv");
+        assert!(Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=64x64:rate=10:duration=5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=sample_rate=44100:duration=5",
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "aac",
+                "-threads",
+                "1",
+            ])
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success());
+        let packet_list = |path: &Path| -> Vec<Value> {
+            let output = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "a:0",
+                    "-show_packets",
+                    "-show_entries",
+                    "packet=pts,pos,size",
+                    "-of",
+                    "json",
+                ])
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()["packets"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let original_packets = packet_list(&source);
+        let index = original_packets
+            .iter()
+            .position(|p| p["pts"].as_i64() == Some(2299))
+            .unwrap();
+        let offset: usize = original_packets[index]["pos"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut data = fs::read(&source).unwrap();
+        // ffprobe's Matroska packet position is the SimpleBlock track-number byte.
+        assert_eq!(data[offset], 0x82);
+        let relative = i16::from_be_bytes([data[offset + 1], data[offset + 2]]);
+        data[offset + 1..offset + 3]
+            .copy_from_slice(&relative.checked_add(500).unwrap().to_be_bytes());
+        let candidate = root.path().join("shifted.mkv");
+        fs::write(&candidate, &data).unwrap();
+        let changed_packets = packet_list(&candidate);
+        assert_eq!(original_packets.len(), changed_packets.len());
+        for (i, (before, after)) in original_packets.iter().zip(&changed_packets).enumerate() {
+            assert_eq!(
+                after["pts"].as_i64().unwrap() - before["pts"].as_i64().unwrap(),
+                if i == index { 500 } else { 0 }
+            );
+            assert_eq!(before["size"], after["size"]);
+        }
+        let frames = |path: &Path| -> Vec<Value> {
+            let output = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "a:0",
+                    "-show_frames",
+                    "-show_entries",
+                    "frame=pts,nb_samples",
+                    "-of",
+                    "json",
+                ])
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()["frames"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let original_frames = frames(&source);
+        let changed_frames = frames(&candidate);
+        assert_eq!(original_frames.len(), changed_frames.len());
+        assert_eq!(
+            original_frames.first().unwrap()["pts"],
+            changed_frames.first().unwrap()["pts"]
+        );
+        assert_eq!(
+            original_frames.last().unwrap()["pts"],
+            changed_frames.last().unwrap()["pts"]
+        );
+        assert_eq!(
+            original_frames
+                .iter()
+                .map(|f| f["nb_samples"].as_u64().unwrap())
+                .sum::<u64>(),
+            changed_frames
+                .iter()
+                .map(|f| f["nb_samples"].as_u64().unwrap())
+                .sum::<u64>()
+        );
+        compare_inventory(&probe(&source).unwrap(), &probe(&candidate).unwrap()).unwrap();
+        fs::copy(&source, &plan.input_path).unwrap();
+        let original = fs::read(&plan.input_path).unwrap();
+        plan.final_output_path = plan.input_path.with_file_name("output.mkv");
+        plan.temp_output_path = crate::staging::path_for(&plan.final_output_path, "tmp");
+        let guard = Guard::start_under(&plan, &rollback, root.path()).unwrap();
+        fs::copy(&candidate, &plan.temp_output_path).unwrap();
+        let error = guard.finish_fixture(&plan).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("decoded audio presentation timeline"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(&plan.input_path).unwrap(), original);
+        assert_eq!(fs::read(&plan.temp_output_path).unwrap(), data);
+        assert!(!plan.final_output_path.exists());
+        let retained = fs::read_dir(rollback)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "rollback"))
+            .unwrap();
+        assert_eq!(fs::read(retained).unwrap(), original);
+    }
+
+    #[test]
     fn real_attachments_are_held_in_source_and_candidate() {
         for source_attachment in [true, false] {
             let Some((root, plan, rollback)) = fixture() else {
                 return;
             };
-            let data = root.path().join("synthetic.txt");
+            let data = root.path().join("synthetic.ttf");
             let attached = root.path().join("attached.mkv");
-            fs::write(&data, b"synthetic attachment").unwrap();
+            fs::write(&data, b"synthetic font attachment").unwrap();
             assert!(Command::new("ffmpeg")
                 .args(["-v", "error", "-i"])
                 .arg(&plan.input_path)
                 .args(["-map", "0", "-c", "copy", "-attach"])
                 .arg(&data)
-                .args(["-metadata:s:t", "mimetype=text/plain"])
+                .args(["-metadata:s:t", "mimetype=application/x-truetype-font"])
                 .arg(&attached)
                 .status()
                 .unwrap()
@@ -1821,7 +2233,7 @@ mod tests {
             } else {
                 let guard = Guard::start_under(&plan, &rollback, root.path()).unwrap();
                 fs::copy(&attached, &plan.temp_output_path).unwrap();
-                let error = guard.finish(&plan).unwrap_err();
+                let error = guard.finish_fixture(&plan).unwrap_err();
                 assert!(
                     format!("{error:#}").contains("unsupported attachment")
                         || format!("{error:#}").contains("unknown media stream codec"),
@@ -1854,7 +2266,7 @@ mod tests {
         assert_eq!(retained.len(), 1);
         assert_eq!(fs::read(&retained[0]).unwrap(), original);
         fs::copy(&plan.input_path, &plan.temp_output_path).unwrap();
-        guard.finish(&plan).unwrap();
+        guard.finish_fixture(&plan).unwrap();
         assert!(!plan.input_path.exists());
         assert_eq!(fs::read(&plan.final_output_path).unwrap(), original);
         assert_eq!(fs::read(&retained[0]).unwrap(), original);
@@ -1878,7 +2290,7 @@ mod tests {
             .unwrap();
         assert!(status.success());
         let candidate = fs::read(&plan.temp_output_path).unwrap();
-        let error = guard.finish(&plan).unwrap_err();
+        let error = guard.finish_fixture(&plan).unwrap_err();
         let message = format!("{error:#}");
         assert!(message.contains(&plan.temp_output_path.display().to_string()));
         assert!(message.contains("inspect it manually"));
@@ -1899,10 +2311,91 @@ mod tests {
             .open(&plan.input_path)
             .unwrap();
         source.write_all(b"changed").unwrap();
-        assert!(guard.finish(&plan).is_err());
+        assert!(guard.finish_fixture(&plan).is_err());
         assert!(!plan.final_output_path.exists());
         assert!(plan.input_path.exists());
         assert_eq!(fs::read_dir(&rollback).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn exclusive_staging_rejects_symlink_inserted_after_guard_start() {
+        use std::os::unix::fs::symlink;
+        let Some((root, plan, rollback)) = fixture() else {
+            return;
+        };
+        let original = fs::read(&plan.input_path).unwrap();
+        let victim = root.path().join("victim");
+        fs::write(&victim, b"do not truncate").unwrap();
+        let mut guard = Guard::start_under(&plan, &rollback, root.path()).unwrap();
+        symlink(&victim, &plan.temp_output_path).unwrap();
+        let error = guard.create_staging(&plan).unwrap_err();
+        assert!(format!("{error:#}").contains("exclusively creating strict staging"));
+        assert_eq!(fs::read(&victim).unwrap(), b"do not truncate");
+        assert!(fs::symlink_metadata(&plan.temp_output_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&plan.input_path).unwrap(), original);
+        assert!(!plan.final_output_path.exists());
+        let retained = fs::read_dir(rollback)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "rollback"))
+            .unwrap();
+        assert_eq!(fs::read(retained).unwrap(), original);
+    }
+
+    #[test]
+    fn pinned_ffmpeg_output_ignores_replaced_staging_path() {
+        use rsmpeg::avformat::AVFormatContextOutput;
+        use std::os::unix::fs::symlink;
+        for replace_with_symlink in [true, false] {
+            let Some((root, plan, rollback)) = fixture() else {
+                return;
+            };
+            let original = fs::read(&plan.input_path).unwrap();
+            let victim = root.path().join("victim");
+            fs::write(&victim, b"do not truncate").unwrap();
+            let mut guard = Guard::start_under(&plan, &rollback, root.path()).unwrap();
+            let url = guard.create_staging(&plan).unwrap();
+            fs::rename(&plan.temp_output_path, root.path().join("original-stage")).unwrap();
+            if replace_with_symlink {
+                symlink(&victim, &plan.temp_output_path).unwrap();
+            } else {
+                fs::write(&plan.temp_output_path, b"another writer").unwrap();
+            }
+            // Opening the output in linked FFmpeg must address the pinned file,
+            // not the substituted pathname, even if FFmpeg opens with truncation.
+            drop(
+                AVFormatContextOutput::builder()
+                    .format_name(cstr::cstr!("mp4"))
+                    .filename(&url)
+                    .build()
+                    .unwrap(),
+            );
+            assert_eq!(fs::read(&victim).unwrap(), b"do not truncate");
+            let error = guard.finish(&plan).unwrap_err();
+            if replace_with_symlink {
+                assert!(fs::symlink_metadata(&plan.temp_output_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
+            } else {
+                assert!(
+                    format!("{error:#}").contains("staging identity changed"),
+                    "{error:#}"
+                );
+                assert_eq!(fs::read(&plan.temp_output_path).unwrap(), b"another writer");
+            }
+            assert_eq!(fs::read(&plan.input_path).unwrap(), original);
+            assert!(!plan.final_output_path.exists());
+            let retained = fs::read_dir(rollback)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "rollback"))
+                .unwrap();
+            assert_eq!(fs::read(retained).unwrap(), original);
+        }
     }
 
     #[test]
@@ -1916,7 +2409,7 @@ mod tests {
         let raced = root.path().join("raced");
         fs::write(&raced, b"another writer's file").unwrap();
         fs::rename(&raced, &plan.temp_output_path).unwrap();
-        let error = guard.finish(&plan).unwrap_err();
+        let error = guard.finish_fixture(&plan).unwrap_err();
         assert!(format!("{error:#}").contains("inspect it manually"));
         assert_eq!(
             fs::read(&plan.temp_output_path).unwrap(),
@@ -1935,7 +2428,7 @@ mod tests {
         let guard = Guard::start_under(&plan, &rollback, root.path()).unwrap();
         fs::copy(&plan.input_path, &plan.temp_output_path).unwrap();
         fs::write(&plan.final_output_path, b"existing destination").unwrap();
-        assert!(guard.finish(&plan).is_err());
+        assert!(guard.finish_fixture(&plan).is_err());
         assert_eq!(fs::read(&plan.input_path).unwrap(), original);
         assert_eq!(
             fs::read(&plan.final_output_path).unwrap(),
@@ -1953,7 +2446,7 @@ mod tests {
         let original = fs::read(&plan.input_path).unwrap();
         let guard = Guard::start_under(&plan, &rollback, root.path()).unwrap();
         fs::copy(&plan.input_path, &plan.temp_output_path).unwrap();
-        guard.finish(&plan).unwrap();
+        guard.finish_fixture(&plan).unwrap();
         assert_eq!(fs::read(&plan.input_path).unwrap(), original);
         let retained = fs::read_dir(&rollback)
             .unwrap()
@@ -2033,7 +2526,7 @@ mod tests {
                 inventory_before,
                 "corruption must leave the probed inventory unchanged"
             );
-            let error = guard.finish(&plan).unwrap_err();
+            let error = guard.finish_fixture(&plan).unwrap_err();
             assert!(
                 format!("{error:#}").contains("strict full video/audio decode failed"),
                 "unexpected error: {error:#}"
@@ -2046,6 +2539,21 @@ mod tests {
                 .find(|path| path.extension().is_some_and(|ext| ext == "rollback"))
                 .unwrap();
             assert_eq!(fs::read(retained).unwrap(), original);
+            if stream == "a:0" {
+                fs::copy(&plan.temp_output_path, &plan.input_path).unwrap();
+                fs::remove_file(&plan.temp_output_path).unwrap();
+                let damaged = fs::read(&plan.input_path).unwrap();
+                assert_eq!(probe(&plan.input_path).unwrap(), inventory_before);
+                let error = Guard::start_under(&plan, &rollback, root.path())
+                    .err()
+                    .expect("corrupt original audio must be held");
+                assert!(
+                    format!("{error:#}").contains("strict full video/audio decode failed"),
+                    "{error:#}"
+                );
+                assert_eq!(fs::read(&plan.input_path).unwrap(), damaged);
+                assert!(!plan.final_output_path.exists());
+            }
         }
     }
 
@@ -2081,7 +2589,7 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        let error = guard.finish(&plan).unwrap_err();
+        let error = guard.finish_fixture(&plan).unwrap_err();
         assert!(format!("{error:#}").contains("container metadata"));
         assert_eq!(fs::read(&plan.input_path).unwrap(), original);
         assert!(!plan.final_output_path.exists());
@@ -2227,15 +2735,17 @@ mod tests {
             let guard = Guard::start_under(&plan, &rollback, root.path()).unwrap();
             fs::copy(&output, &plan.temp_output_path).unwrap();
             if same_payloads {
-                guard.finish(&plan).expect("matching names and payloads");
+                guard
+                    .finish_fixture(&plan)
+                    .expect("matching names and payloads");
                 assert!(!plan.input_path.exists());
                 assert_eq!(
                     fs::read(&plan.final_output_path).unwrap(),
                     fs::read(&output).unwrap()
                 );
             } else {
-                let error = guard.finish(&plan).unwrap_err();
-                assert!(format!("{error:#}").contains("audio/subtitle packet content"));
+                let error = guard.finish_fixture(&plan).unwrap_err();
+                assert!(format!("{error:#}").contains("subtitle packet content"));
                 assert_eq!(fs::read(&plan.input_path).unwrap(), original);
                 assert!(!plan.final_output_path.exists());
             }
@@ -2309,7 +2819,7 @@ mod tests {
             candidate.write_all(&vec![0xff; size]).unwrap();
             candidate.flush().unwrap();
             assert_eq!(probe(&plan.temp_output_path).unwrap(), before);
-            let error = guard.finish(&plan).unwrap_err();
+            let error = guard.finish_fixture(&plan).unwrap_err();
             assert!(
                 format!("{error:#}").contains("strict full video/audio decode failed"),
                 "{error:#}"
@@ -2317,13 +2827,13 @@ mod tests {
             assert_eq!(fs::read(&plan.input_path).unwrap(), original);
             assert!(!plan.final_output_path.exists());
         } else if let Ok(expected) = std::env::var("DPN_TEST_EXPECT_INVENTORY_ERROR") {
-            let error = guard.finish(&plan).unwrap_err();
+            let error = guard.finish_fixture(&plan).unwrap_err();
             assert!(format!("{error:#}").contains(&expected), "{error:#}");
             assert_eq!(fs::read(&plan.input_path).unwrap(), original);
             assert!(!plan.final_output_path.exists());
         } else {
             guard
-                .finish(&plan)
+                .finish_fixture(&plan)
                 .expect("guard must decode media without external executables");
             assert!(!plan.input_path.exists());
             assert_eq!(fs::read(&plan.final_output_path).unwrap(), original);
@@ -2774,7 +3284,7 @@ mod tests {
                     let original = fs::read(&plan.input_path).unwrap();
                     let guard = Guard::start_under(&plan, &rollback, root.path()).unwrap();
                     fs::copy(&duplicate, &plan.temp_output_path).unwrap();
-                    let error = guard.finish(&plan).unwrap_err();
+                    let error = guard.finish_fixture(&plan).unwrap_err();
                     assert!(format!("{error:#}")
                         .contains("discarded duplicate or unsupported container HDR metadata"));
                     assert_eq!(fs::read(&plan.input_path).unwrap(), original);
@@ -2850,7 +3360,7 @@ mod tests {
             fs::copy(&candidate, &plan.temp_output_path).unwrap();
             if case == "preserved" {
                 guard
-                    .finish(&plan)
+                    .finish_fixture(&plan)
                     .expect("matching side data must be accepted");
                 assert!(!plan.input_path.exists());
                 assert_eq!(
@@ -2858,7 +3368,7 @@ mod tests {
                     fs::read(&candidate).unwrap()
                 );
             } else {
-                let error = guard.finish(&plan).unwrap_err();
+                let error = guard.finish_fixture(&plan).unwrap_err();
                 assert!(
                     format!("{error:#}").contains("side data was not preserved exactly"),
                     "{case}: {error:#}"
@@ -2899,7 +3409,7 @@ mod tests {
         let original = fs::read(&plan.input_path).unwrap();
         let guard = Guard::start_under(&plan, &rollback, root.path()).unwrap();
         fs::copy(&stereo, &plan.temp_output_path).unwrap();
-        let error = guard.finish(&plan).unwrap_err();
+        let error = guard.finish_fixture(&plan).unwrap_err();
         assert!(
             format!("{error:#}").contains("unsupported stream side data type"),
             "{error:#}"
@@ -3003,7 +3513,7 @@ mod tests {
         let source_metadata = file.metadata().unwrap();
         let guard = Guard::start_under(&plan, &rollback, &root).unwrap();
         fs::copy(&plan.input_path, &plan.temp_output_path).unwrap();
-        guard.finish(&plan).unwrap();
+        guard.finish_fixture(&plan).unwrap();
         let retained = fs::read_dir(&rollback)
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -3122,7 +3632,7 @@ mod tests {
             .expect("read-only source with visible xattr");
         fs::copy(&readonly_input, &readonly_plan.temp_output_path).unwrap();
         guard
-            .finish(&readonly_plan)
+            .finish_fixture(&readonly_plan)
             .expect("preserve read-only metadata");
         assert!(!readonly_input.exists());
         let readonly_backup = fs::read_dir(&rollback)
@@ -3238,7 +3748,7 @@ mod tests {
             assert_eq!(manifest["rollback_uid"], unsafe { libc::geteuid() });
             assert_eq!(manifest["expected_output_uid"], unsafe { libc::geteuid() });
             fs::copy(&input, &plan.temp_output_path).unwrap();
-            guard.finish(&plan).unwrap();
+            guard.finish_fixture(&plan).unwrap();
             assert!(!input.exists());
             for path in [&retained, &plan.final_output_path] {
                 let file = File::open(path).unwrap();
@@ -3474,7 +3984,7 @@ mod tests {
         let guard = Guard::start_under(&plan, &rollback, root.path()).unwrap();
         fs::copy(&plan.input_path, &plan.temp_output_path).unwrap();
         fs::set_permissions(&plan.temp_output_path, fs::Permissions::from_mode(0o600)).unwrap();
-        guard.finish(&plan).unwrap();
+        guard.finish_fixture(&plan).unwrap();
         let retained = fs::read_dir(&rollback)
             .unwrap()
             .map(|entry| entry.unwrap().path())

@@ -28,6 +28,8 @@ pub(crate) struct ConversionParams<'a> {
     pub(crate) should_ocr: bool,
     pub(crate) ocr_stream_filter: &'a subtitle_ocr::OcrStreamFilter,
     pub(crate) audio_decode_error_limits: AudioDecodeErrorLimits,
+    pub(crate) strict_video_timing: bool,
+    pub(crate) strict_output_url: Option<&'a CStr>,
     pub(crate) hw_accel: HwAccel,
 }
 
@@ -86,6 +88,8 @@ pub(crate) fn convert_video_file(
         should_ocr,
         ocr_stream_filter,
         audio_decode_error_limits,
+        strict_video_timing,
+        strict_output_url,
         hw_accel,
     } = params;
     audio_decode_error_limits.validate()?;
@@ -101,10 +105,22 @@ pub(crate) fn convert_video_file(
         input_format_context.dump(0, input_file)?;
     }
 
-    let mut output_format_context = AVFormatContextOutput::create(output_file)?;
-
     let output_path_buf = cstr_to_path_buf(output_file);
     let output_path = output_path_buf.as_path();
+    let mut output_format_context = if let Some(url) = strict_output_url {
+        let format = match output_path.extension().and_then(|ext| ext.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("mp4") => cstr::cstr!("mp4"),
+            Some(ext) if ext.eq_ignore_ascii_case("m4v") => cstr::cstr!("ipod"),
+            _ => bail!("unsupported strict staging output format"),
+        };
+        AVFormatContextOutput::builder()
+            .format_name(format)
+            .filename(url)
+            .build()?
+    } else {
+        AVFormatContextOutput::create(output_file)?
+    };
+    let output_file = strict_output_url.unwrap_or(output_file);
 
     let mut stream_contexts: Vec<StreamProcessingContext> = Vec::new();
     let mut progress_tracker = create_progress_tracker(&mut input_format_context);
@@ -710,6 +726,11 @@ pub(crate) fn convert_video_file(
             }
         }
 
+        if strict_video_timing && media_type == ffi::AVMEDIA_TYPE_VIDEO {
+            unsafe {
+                (*encode_context.as_mut_ptr()).flags |= ffi::AV_CODEC_FLAG_FRAME_DURATION as i32;
+            }
+        }
         let open_result = encode_context
             .open(None)
             .with_context(|| format!("Error opening {} encoder", media_label));
@@ -738,6 +759,7 @@ pub(crate) fn convert_video_file(
             input_stream_index: InputStreamId::new(stream.index),
             output_stream_index: OutputStreamId::new(output_stream.index),
             media_type,
+            strict_video_timing,
             frame_buffer,
             resample_context,
             pts: AtomicI64::new(0),

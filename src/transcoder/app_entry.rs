@@ -31,15 +31,23 @@ use crate::transcoder::h264::{DecoderError, HwEncoderInitError, HwProfileLevelMi
 use crate::transcoder::helpers::{describe_bitrate, describe_resolution, devices_support_codec};
 use crate::transcoder::pipeline::{
     assess_direct_play_compatibility, AudioDecodeErrorLimits, CudaResizeInputNotCuda,
-    DirectPlayConstraints,
+    DirectPlayConstraints, StrictVideoTimingError,
 };
 use crate::transcoder::quality::{QualityLimits, VideoCodecPreference};
 use crate::transcoder::verification::{validate_output_file, OutputValidationOptions};
 use crate::transcoder::ConversionOutcome;
 use crate::types::{OcrFormat, OutputFormat, ResizeBackend};
 
-fn should_retry_software_resize(err: &anyhow::Error, backend: ResizeBackend) -> bool {
-    backend == ResizeBackend::Auto && err.downcast_ref::<CudaResizeInputNotCuda>().is_some()
+fn should_retry_software_resize(err: &anyhow::Error, backend: ResizeBackend, strict: bool) -> bool {
+    !strict
+        && backend == ResizeBackend::Auto
+        && err.downcast_ref::<CudaResizeInputNotCuda>().is_some()
+}
+
+fn skip_h264_retry(err: &anyhow::Error, strict: bool) -> bool {
+    strict
+        || err.downcast_ref::<CudaResizeInputNotCuda>().is_some()
+        || err.downcast_ref::<StrictVideoTimingError>().is_some()
 }
 
 pub(crate) fn run(mut args: Args, matches_snapshot: ArgMatches) -> Result<()> {
@@ -671,7 +679,7 @@ fn run_conversion(
     };
 
     #[cfg(target_os = "linux")]
-    let guard = if args.servarr_strict_preservation && !args.dry_run {
+    let mut guard = if args.servarr_strict_preservation && !args.dry_run {
         let plan = plan
             .as_ref()
             .context("strict preservation requires a replacement plan")?;
@@ -766,6 +774,10 @@ fn run_conversion(
     };
     let conversion_output_file = temp_output_cstring.as_deref().unwrap_or(output_file);
 
+    if args.servarr_strict_preservation && !args.dry_run && temp_output_cstring.is_some() {
+        bail!("strict preservation cannot safely clean or promote the Matroska conversion intermediate");
+    }
+
     if args.dry_run {
         let report = build_dry_run_report(DryRunInputs {
             args: &args,
@@ -785,6 +797,23 @@ fn run_conversion(
         println!("{}", report.render(args.output));
         return Ok(());
     }
+
+    #[cfg(target_os = "linux")]
+    let strict_output_url = if needs_conversion {
+        match guard.as_mut() {
+            Some(guard) => Some(
+                guard.create_staging(
+                    plan.as_ref()
+                        .context("strict preservation requires a replacement plan")?,
+                )?,
+            ),
+            None => None,
+        }
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let strict_output_url: Option<std::ffi::CString> = None;
 
     let conversion_params = ConversionParams {
         sub_mode: args.sub_mode,
@@ -810,6 +839,8 @@ fn run_conversion(
             max_packets: args.audio_decode_error_max_packets,
             max_ratio: args.audio_decode_error_max_ratio,
         },
+        strict_video_timing: args.servarr_strict_preservation,
+        strict_output_url: strict_output_url.as_deref(),
         hw_accel: args.hw_accel,
     };
 
@@ -825,11 +856,9 @@ fn run_conversion(
         };
         let _conversion_slot = acquire_slot()?;
         let mut result = convert_video_file(input_file, conversion_output_file, conversion_params);
-        if result
-            .as_ref()
-            .err()
-            .is_some_and(|err| should_retry_software_resize(err, args.resize_backend))
-        {
+        if result.as_ref().err().is_some_and(|err| {
+            should_retry_software_resize(err, args.resize_backend, args.servarr_strict_preservation)
+        }) {
             warn!("CUDA decoding fell back to software; retrying with software resize");
             cleanup_partial_output(conversion_output_file);
             retry_params = retry_params.with_resize_backend(ResizeBackend::Software);
@@ -849,7 +878,7 @@ fn run_conversion(
 
     if needs_conversion {
         if let Err(err0) = conversion_result {
-            if err0.downcast_ref::<CudaResizeInputNotCuda>().is_some() {
+            if skip_h264_retry(&err0, args.servarr_strict_preservation) {
                 conversion_result = Err(err0);
             } else if target_video_codec == ffi::AV_CODEC_ID_H264 {
                 conversion_result = match err0.downcast::<HwProfileLevelMismatch>() {
@@ -893,7 +922,7 @@ fn run_conversion(
 
     let mut output_ready = conversion_result.is_ok() && needs_conversion && !output_is_mkv;
 
-    if conversion_result.is_ok() && should_ocr {
+    if conversion_result.is_ok() && should_ocr && !args.servarr_strict_preservation {
         let mux_source_file = if needs_conversion {
             conversion_output_file
         } else {
@@ -945,17 +974,8 @@ fn run_conversion(
 
     if let Some(tmp_cstr) = temp_output_cstring.as_ref() {
         let tmp_path = cstr_to_path_buf(tmp_cstr);
-        if tmp_path != output_path {
-            if args.servarr_strict_preservation {
-                if conversion_result.is_ok() {
-                    if let Err(err) = fs::remove_file(&tmp_path) {
-                        conversion_result =
-                            Err(err).context("removing guarded conversion staging file");
-                    }
-                }
-            } else {
-                let _ = fs::remove_file(&tmp_path);
-            }
+        if tmp_path != output_path && !args.servarr_strict_preservation {
+            let _ = fs::remove_file(&tmp_path);
         }
     }
 
@@ -998,7 +1018,11 @@ fn run_conversion(
                     );
                 }
             } else {
-                warn!("Strict preservation left any staging output for manual inspection.");
+                warn!(
+                    "Strict preservation left any staging output for manual inspection: '{}' and '{}'.",
+                    cstr_to_path_buf(conversion_output_file).display(),
+                    output_path.display()
+                );
             }
             Err(err)
         }
@@ -1178,15 +1202,44 @@ mod tests {
     #[test]
     fn software_resize_retry_only_applies_to_automatic_backend() {
         let error = anyhow!(CudaResizeInputNotCuda { format: 1 });
-        assert!(should_retry_software_resize(&error, ResizeBackend::Auto));
-        assert!(!should_retry_software_resize(&error, ResizeBackend::Cuda));
+        assert!(should_retry_software_resize(
+            &error,
+            ResizeBackend::Auto,
+            false
+        ));
         assert!(!should_retry_software_resize(
             &error,
-            ResizeBackend::Software
+            ResizeBackend::Cuda,
+            false
+        ));
+        assert!(!should_retry_software_resize(
+            &error,
+            ResizeBackend::Software,
+            false
         ));
         assert!(!should_retry_software_resize(
             &anyhow!("unrelated error"),
-            ResizeBackend::Auto
+            ResizeBackend::Auto,
+            false
+        ));
+    }
+
+    #[test]
+    fn strict_timing_failure_does_not_trigger_conversion_retries() {
+        let error = anyhow!(StrictVideoTimingError("is unavailable"))
+            .context("Failed to flush video decoder");
+        assert!(skip_h264_retry(&error, false));
+        assert!(!should_retry_software_resize(
+            &error,
+            ResizeBackend::Auto,
+            false
+        ));
+        assert!(!skip_h264_retry(&anyhow!("unrelated error"), false));
+        assert!(skip_h264_retry(&anyhow!("unrelated error"), true));
+        assert!(!should_retry_software_resize(
+            &anyhow!(CudaResizeInputNotCuda { format: 1 }),
+            ResizeBackend::Auto,
+            true
         ));
     }
 
@@ -1212,6 +1265,29 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn strict_matroska_real_conversion_preserves_rollback() {
+        run_unprivileged_conversion(false, false, false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn strict_subtitle_conversion_is_held_when_not_packet_identical() {
+        run_unprivileged_conversion(true, false, false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn strict_matroska_intermediate_does_not_overwrite_or_remove_competing_file() {
+        run_unprivileged_conversion(false, true, true);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn strict_matroska_intermediate_is_held_before_conversion() {
+        run_unprivileged_conversion(false, true, false);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_unprivileged_conversion(with_subtitle: bool, target_mkv: bool, competing: bool) {
         use std::os::fd::AsRawFd;
         use std::process::Command;
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
@@ -1254,6 +1330,15 @@ mod tests {
         } else {
             command = Command::new(std::env::current_exe().unwrap());
         }
+        if with_subtitle {
+            command.env("DPN_TEST_WITH_SUBTITLE", "1");
+        }
+        if target_mkv {
+            command.env("DPN_TEST_TARGET_MKV", "1");
+        }
+        if competing {
+            command.env("DPN_TEST_MKV_SENTINEL", "1");
+        }
         let status = command.args(["--exact", "transcoder::app::app_entry::tests::child_strict_matroska_conversion_is_unprivileged", "--nocapture"])
             .env("DPN_TEST_UNPRIVILEGED_CONVERSION_ROOT", root.path()).status().unwrap();
         assert!(status.success());
@@ -1277,8 +1362,9 @@ mod tests {
             .find_map(|line| line.strip_prefix("CapEff:"))
             .unwrap()
             .trim();
+        // CAP_SYS_ADMIN (21) and CAP_CHOWN (0) must both be absent.
         assert_eq!(
-            u64::from_str_radix(capabilities, 16).unwrap() & (1 << 21),
+            u64::from_str_radix(capabilities, 16).unwrap() & ((1 << 21) | 1),
             0
         );
         let root = PathBuf::from(root);
@@ -1288,22 +1374,51 @@ mod tests {
         fs::create_dir(&library).unwrap();
         fs::create_dir(&rollback).unwrap();
         let input = library.join("episode.mkv");
-        assert!(Command::new("ffmpeg")
+        let with_subtitle = std::env::var_os("DPN_TEST_WITH_SUBTITLE").is_some();
+        let target_mkv = std::env::var_os("DPN_TEST_TARGET_MKV").is_some();
+        let mut fixture = Command::new("ffmpeg");
+        fixture.args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=64x64:rate=10:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=sample_rate=48000:duration=2",
+        ]);
+        if with_subtitle {
+            let subtitle = root.join("synthetic.srt");
+            fs::write(
+                &subtitle,
+                "1\n00:00:00,100 --> 00:00:01,000\nSynthetic sign\n",
+            )
+            .unwrap();
+            fixture.arg("-i").arg(&subtitle).args([
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "2:s",
+                "-c:s",
+                "srt",
+                "-metadata:s:s:0",
+                "language=eng",
+                "-metadata:s:s:0",
+                "title=Signs",
+                "-disposition:s:0",
+                "forced",
+            ]);
+        }
+        assert!(fixture
             .args([
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=size=64x64:rate=10:duration=2",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=sample_rate=48000:duration=2",
                 "-c:v",
                 "mpeg4",
                 "-c:a",
-                "mp2",
+                if target_mkv { "aac" } else { "mp2" },
                 "-metadata:s:v:0",
                 "language=eng",
                 "-metadata:s:a:0",
@@ -1313,7 +1428,7 @@ mod tests {
                 "-disposition:a:0",
                 "default",
                 "-threads",
-                "1"
+                "1",
             ])
             .arg(&input)
             .status()
@@ -1327,12 +1442,31 @@ mod tests {
         let inventory: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
         assert!(inventory["streams"][0].get("duration").is_none());
         assert!(inventory["streams"][0]["tags"]["DURATION"].is_string());
+        assert_eq!(
+            inventory["streams"][1]["codec_name"],
+            if target_mkv { "aac" } else { "mp2" }
+        );
+        if with_subtitle {
+            assert_eq!(inventory["streams"][2]["tags"]["title"], "Signs");
+            assert_eq!(inventory["streams"][2]["disposition"]["forced"], 1);
+        }
         let original = fs::read(&input).unwrap();
         let empty_path = root.join("empty-path");
         fs::create_dir(&empty_path).unwrap();
         // This child process runs only this test; fixture generation is complete.
+        let fixture_path = std::env::var_os("PATH").unwrap_or_default();
         std::env::set_var("PATH", &empty_path);
-        let final_path = library.join("episode.fixed.mp4");
+        let final_path = library.join(if target_mkv {
+            "episode.fixed.mkv"
+        } else {
+            "episode.fixed.mp4"
+        });
+        let competing_intermediate =
+            crate::staging::path_for(&final_path, "conv").with_extension("mp4");
+        let competing = std::env::var_os("DPN_TEST_MKV_SENTINEL").is_some();
+        if competing {
+            fs::write(&competing_intermediate, b"competing writer").unwrap();
+        }
         let temp = servarr::staging_path_for(&final_path);
         let plan = ReplacePlan {
             kind: IntegrationKind::Sonarr,
@@ -1347,21 +1481,69 @@ mod tests {
             backup_path: library.join("episode.direct-play-nice.bak.mkv"),
         };
         let mut args = Args::parse_from(["direct_play_nice", "--hw-accel", "none"]);
+        if target_mkv {
+            args.streaming_devices = Some(vec![
+                Args::parse_device_selection("fire_tv_stick_4k").unwrap()
+            ]);
+        }
         args.servarr_strict_preservation = true;
         args.servarr_rollback_dir = Some(rollback.clone());
-        let error = run_conversion(&args, Some(plan), &None, Some(&root))
-            .expect_err("unverified conversion must be held");
-        let message = format!("{error:#}");
-        assert!(
-            message.contains("audio/subtitle packet content")
-                || message.contains("video packet presentation timing changed")
-                || message.contains("video packet presentation timing is unavailable or ambiguous")
-                || message.contains("unsupported or corrupt video packet timing metadata"),
-            "{message}"
-        );
-        assert_eq!(fs::read(&input).unwrap(), original);
-        assert!(!final_path.exists());
-        assert!(temp.is_file());
+        let result = run_conversion(&args, Some(plan), &None, Some(&root));
+        if target_mkv {
+            let error = result.expect_err("strict Matroska intermediate must be held");
+            if competing {
+                assert!(format!("{error:#}").contains("already exists"), "{error:#}");
+                assert_eq!(
+                    fs::read(&competing_intermediate).unwrap(),
+                    b"competing writer"
+                );
+            } else {
+                assert!(
+                    format!("{error:#}").contains("cannot safely clean or promote"),
+                    "{error:#}"
+                );
+                assert!(!competing_intermediate.exists());
+            }
+            assert_eq!(fs::read(&input).unwrap(), original);
+            assert!(!final_path.exists());
+            assert!(!temp.exists());
+        } else if with_subtitle {
+            let error = result.expect_err("unverified subtitle conversion must be held");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("media stream metadata")
+                    || message.contains("subtitle packet content")
+                    || message.contains("media stream count changed"),
+                "{message}"
+            );
+            assert_eq!(fs::read(&input).unwrap(), original);
+            assert!(!final_path.exists());
+            assert!(temp.is_file());
+        } else {
+            result.expect("unprivileged guarded conversion must succeed");
+            assert!(!input.exists());
+            assert!(final_path.is_file());
+            std::env::set_var("PATH", fixture_path);
+            let output_probe = Command::new("ffprobe")
+                .args(["-v", "error", "-show_streams", "-of", "json"])
+                .arg(&final_path)
+                .output()
+                .unwrap();
+            assert!(output_probe.status.success());
+            let output_inventory: serde_json::Value =
+                serde_json::from_slice(&output_probe.stdout).unwrap();
+            assert_eq!(output_inventory["streams"][0]["codec_name"], "h264");
+            assert_eq!(output_inventory["streams"][1]["codec_name"], "aac");
+            assert_eq!(
+                output_inventory["streams"][1]["channels"],
+                inventory["streams"][1]["channels"]
+            );
+            assert_eq!(output_inventory["streams"][1]["tags"]["language"], "eng");
+        }
+        if competing {
+            assert!(fs::read_dir(&rollback).unwrap().next().is_none());
+            return;
+        }
         let retained = fs::read_dir(&rollback)
             .unwrap()
             .map(|entry| entry.unwrap().path())

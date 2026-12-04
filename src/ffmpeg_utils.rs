@@ -784,6 +784,7 @@ pub(crate) struct StreamProcessingContext {
     pub(crate) input_stream_index: InputStreamId,
     pub(crate) output_stream_index: OutputStreamId,
     pub(crate) media_type: ffi::AVMediaType,
+    pub(crate) strict_video_timing: bool,
     pub(crate) frame_buffer: Option<AVAudioFifo>, // TODO: Support video stream buffers too?
     pub(crate) resample_context: Option<SwrContext>,
     pub(crate) pts: AtomicI64,

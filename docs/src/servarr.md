@@ -133,17 +133,30 @@ Linux can hide privileged attributes such as `trusted.*` from the service
 account. DPN cannot assure that those hidden attributes are preserved. It also
 cannot preserve inode change time (`ctime`) or creation time (`birthtime`).
 
-DPN rejects existing staging or output files. Before promotion, it compares the
-container metadata, streams, and chapters. It then fully decodes every video and
-audio stream with single-threaded linked FFmpeg decoders and rejects decoder
-errors, corrupt frames, and error-level FFmpeg messages. Each inspection runs
-in a separate DPN process, so unrelated FFmpeg errors in the main process do
-not affect it. For each audio and subtitle stream, DPN compares a SHA-256
-fingerprint of the codec configuration, time base, ordered packet bytes,
-timestamps, durations, flags, and supported packet side data. Stream positions
-must also match. Audio re-encoding and repacketization normally cause a hold,
-even if the result might sound or look the same. Missing presentation timestamps
-and unknown packet side data also hold the job.
+DPN rejects existing staging or output files. It creates the staging file
+exclusively without following symlinks, then gives FFmpeg a path to the open file
+descriptor. Before promotion, it checks that the staging path still names that
+file. This requires a usable `/proc/self/fd` on Linux. DPN also compares the
+container metadata, streams, and chapters. It fully decodes every source audio
+stream and every candidate audio and video stream with single-threaded linked
+FFmpeg decoders. It rejects decoder errors, corrupt frames, and error-level
+FFmpeg messages. For audio, it compares track metadata, language, channel count
+and decoded duration within 100 milliseconds. It also checks decoded audio
+presentation times throughout each track. Each track must have continuous,
+ordered coverage within two milliseconds or twice its time-base tick, whichever
+is larger. A tick larger than five milliseconds is held. The source and output
+start times must be within 20 milliseconds, and their end times within 30
+milliseconds. Missing or ambiguous timestamps hold the job. These limits may
+hold otherwise playable files. Audio packet bytes need not match,
+so DPN can accept a re-encode. These checks do not prove that the audio content
+is equivalent; even a different tone can pass. Each inspection runs in a separate
+DPN process, so unrelated FFmpeg errors in the main process do not affect it.
+For each subtitle stream, DPN compares a SHA-256 fingerprint of the codec
+configuration, time base, ordered packet bytes, timestamps, durations and flags.
+Stream positions must also match. Subtitle packet side data is not supported.
+For example, a SubRip-to-`mov_text` conversion is held rather than assumed to
+preserve the text. Missing presentation timestamps and unknown audio packet
+side data also hold the job.
 DPN compares display matrices and supported
 mastering-display and content-light metadata exactly. It holds unknown or
 invalid stream side data rather than ignoring it. For MOV and MP4, it also
@@ -171,13 +184,16 @@ normalizes the reported times to exact fractions. Missing or repeated timestamps
 nonpositive durations, discarded packets, and packet side data hold the job.
 DPN holds a file with more than 2,000,000 video packets across all streams to
 bound memory use. Demuxers may still derive timestamps; matching packet timing
-does not prove that decoded frames stay in sync throughout the file. Audio and
-subtitle packet timing must also match exactly.
+does not prove that decoded frames stay in sync throughout the file. Subtitle
+packet timing must also match exactly.
 
 A failed verification may leave a staging file and block a later run. DPN does
-not automatically remove it: pathname-based creation cannot prove ownership
-against a competing writer. Stop competing writers and inspect the named path
-before removing anything manually.
+not automatically remove it: even with an exclusively created file, a
+competing writer can replace its pathname. Strict mode does not retry failed
+conversions or remove conversion intermediates by pathname. It holds Matroska conversions
+that require an intermediate file instead. It does not run subtitle OCR: bitmap
+subtitles are held by the guard. Stop competing writers and inspect the named
+path before removing anything manually.
 
 The guard rejects ambiguous streams, bitmap subtitles, attachments, attached
 pictures, unavailable or ambiguous timing, and unsupported stream types. It also

@@ -153,6 +153,33 @@ pub(crate) fn process_video_stream(
     Ok(())
 }
 
+#[derive(Debug)]
+pub(crate) struct StrictVideoTimingError(pub(crate) &'static str);
+
+impl std::fmt::Display for StrictVideoTimingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "strict video frame duration {}", self.0)
+    }
+}
+
+impl std::error::Error for StrictVideoTimingError {}
+
+fn exact_video_frame_duration(
+    duration: i64,
+    source: ffi::AVRational,
+    output: ffi::AVRational,
+) -> std::result::Result<i64, StrictVideoTimingError> {
+    if duration <= 0 || source.num <= 0 || source.den <= 0 || output.num <= 0 || output.den <= 0 {
+        return Err(StrictVideoTimingError("is unavailable"));
+    }
+    let numerator = i128::from(duration) * i128::from(source.num) * i128::from(output.den);
+    let denominator = i128::from(source.den) * i128::from(output.num);
+    if numerator % denominator != 0 {
+        return Err(StrictVideoTimingError("cannot be represented exactly"));
+    }
+    i64::try_from(numerator / denominator).map_err(|_| StrictVideoTimingError("overflow"))
+}
+
 fn drain_video_decoder(
     stream_processing_context: &mut StreamProcessingContext,
     output_format_context: &mut AVFormatContextOutput,
@@ -215,7 +242,16 @@ fn drain_video_decoder(
             stream_processing_context.encode_context.time_base,
         );
 
-        let new_frame = if matches!(
+        let strict_duration = if stream_processing_context.strict_video_timing {
+            Some(exact_video_frame_duration(
+                frame.duration,
+                stream_processing_context.decode_context.time_base,
+                stream_processing_context.encode_context.time_base,
+            )?)
+        } else {
+            None
+        };
+        let mut new_frame = if matches!(
             stream_processing_context.resize_backend,
             ResizeBackend::Cuda
         ) {
@@ -224,6 +260,11 @@ fn drain_video_decoder(
             resize_software_frame(stream_processing_context, frame, rescaled_pts)?
         };
 
+        if let Some(duration) = strict_duration {
+            unsafe {
+                (*new_frame.as_mut_ptr()).duration = duration;
+            }
+        }
         encode_and_write_frame(
             &mut stream_processing_context.encode_context,
             output_format_context,
@@ -1246,6 +1287,30 @@ mod resize_quality_tests {
             sws_flags_for_frame_transform(ResizeQuality::Spline, 1280, 720, 640, 360),
             ffi::SWS_SPLINE | ffi::SWS_ACCURATE_RND
         );
+    }
+
+    #[test]
+    fn strict_frame_duration_requires_exact_rescaling() {
+        let ms = ffi::AVRational { num: 1, den: 1000 };
+        let tenth = ffi::AVRational { num: 1, den: 10 };
+        assert_eq!(exact_video_frame_duration(100, ms, tenth).unwrap(), 1);
+        assert!(exact_video_frame_duration(99, ms, tenth).is_err());
+        assert!(exact_video_frame_duration(0, ms, tenth).is_err());
+        assert!(
+            exact_video_frame_duration(100, ffi::AVRational { num: 0, den: 1 }, tenth).is_err()
+        );
+        assert!(exact_video_frame_duration(
+            i64::MAX,
+            ffi::AVRational {
+                num: i32::MAX,
+                den: 1
+            },
+            ffi::AVRational {
+                num: 1,
+                den: i32::MAX
+            }
+        )
+        .is_err());
     }
 
     #[test]
