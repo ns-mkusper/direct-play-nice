@@ -1265,29 +1265,40 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn strict_matroska_real_conversion_preserves_rollback() {
-        run_unprivileged_conversion(false, false, false);
+        run_unprivileged_conversion(false, false, false, false);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn strict_subtitle_conversion_is_held_when_not_packet_identical() {
-        run_unprivileged_conversion(true, false, false);
+        run_unprivileged_conversion(true, false, false, false);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn strict_matroska_intermediate_does_not_overwrite_or_remove_competing_file() {
-        run_unprivileged_conversion(false, true, true);
+        run_unprivileged_conversion(false, true, true, false);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn strict_matroska_intermediate_is_held_before_conversion() {
-        run_unprivileged_conversion(false, true, false);
+        run_unprivileged_conversion(false, true, false, false);
     }
 
     #[cfg(target_os = "linux")]
-    fn run_unprivileged_conversion(with_subtitle: bool, target_mkv: bool, competing: bool) {
+    #[test]
+    fn strict_fractional_frame_rate_preserves_rollback() {
+        run_unprivileged_conversion(false, false, false, true);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_unprivileged_conversion(
+        with_subtitle: bool,
+        target_mkv: bool,
+        competing: bool,
+        fractional: bool,
+    ) {
         use std::os::fd::AsRawFd;
         use std::process::Command;
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
@@ -1339,6 +1350,9 @@ mod tests {
         if competing {
             command.env("DPN_TEST_MKV_SENTINEL", "1");
         }
+        if fractional {
+            command.env("DPN_TEST_FRACTIONAL_RATE", "1");
+        }
         let status = command.args(["--exact", "transcoder::app::app_entry::tests::child_strict_matroska_conversion_is_unprivileged", "--nocapture"])
             .env("DPN_TEST_UNPRIVILEGED_CONVERSION_ROOT", root.path()).status().unwrap();
         assert!(status.success());
@@ -1376,6 +1390,7 @@ mod tests {
         let input = library.join("episode.mkv");
         let with_subtitle = std::env::var_os("DPN_TEST_WITH_SUBTITLE").is_some();
         let target_mkv = std::env::var_os("DPN_TEST_TARGET_MKV").is_some();
+        let fractional = std::env::var_os("DPN_TEST_FRACTIONAL_RATE").is_some();
         let mut fixture = Command::new("ffmpeg");
         fixture.args([
             "-v",
@@ -1383,7 +1398,11 @@ mod tests {
             "-f",
             "lavfi",
             "-i",
-            "color=size=64x64:rate=10:duration=2",
+            if fractional {
+                "color=size=64x64:rate=24000/1001:duration=2"
+            } else {
+                "color=size=64x64:rate=10:duration=2"
+            },
             "-f",
             "lavfi",
             "-i",
@@ -1440,6 +1459,10 @@ mod tests {
             .output()
             .unwrap();
         let inventory: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        if fractional {
+            assert_eq!(inventory["streams"][0]["time_base"], "1/1000");
+            assert_eq!(inventory["streams"][0]["r_frame_rate"], "24000/1001");
+        }
         assert!(inventory["streams"][0].get("duration").is_none());
         assert!(inventory["streams"][0]["tags"]["DURATION"].is_string());
         assert_eq!(
@@ -1450,6 +1473,31 @@ mod tests {
             assert_eq!(inventory["streams"][2]["tags"]["title"], "Signs");
             assert_eq!(inventory["streams"][2]["disposition"]["forced"], 1);
         }
+        let video_packets = |path: &std::path::Path| -> Vec<serde_json::Value> {
+            let output = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-fflags",
+                    "+nofillin+noparse",
+                    "-select_streams",
+                    "v:0",
+                    "-show_packets",
+                    "-show_entries",
+                    "packet=pts_time,duration_time,flags",
+                    "-of",
+                    "json",
+                ])
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["packets"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let original_video_packets = fractional.then(|| video_packets(&input));
         let original = fs::read(&input).unwrap();
         let empty_path = root.join("empty-path");
         fs::create_dir(&empty_path).unwrap();
@@ -1489,6 +1537,7 @@ mod tests {
         args.servarr_strict_preservation = true;
         args.servarr_rollback_dir = Some(rollback.clone());
         let result = run_conversion(&args, Some(plan), &None, Some(&root));
+
         if target_mkv {
             let error = result.expect_err("strict Matroska intermediate must be held");
             if competing {
@@ -1539,6 +1588,22 @@ mod tests {
                 inventory["streams"][1]["channels"]
             );
             assert_eq!(output_inventory["streams"][1]["tags"]["language"], "eng");
+            if let Some(source_packets) = original_video_packets {
+                let output_packets = video_packets(&final_path);
+                assert_eq!(source_packets.len(), 48);
+                assert_eq!(source_packets.len(), output_packets.len());
+                for (source, output) in source_packets.iter().zip(output_packets.iter()) {
+                    assert_eq!(source["pts_time"], output["pts_time"]);
+                    assert_eq!(source["flags"], output["flags"]);
+                    let seconds =
+                        |value: &serde_json::Value| value.as_str().unwrap().parse::<f64>().unwrap();
+                    assert!(
+                        (seconds(&source["duration_time"]) - seconds(&output["duration_time"]))
+                            .abs()
+                            <= 0.001_001
+                    );
+                }
+            }
         }
         if competing {
             assert!(fs::read_dir(&rollback).unwrap().next().is_none());

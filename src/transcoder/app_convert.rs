@@ -727,6 +727,11 @@ pub(crate) fn convert_video_file(
         }
 
         if strict_video_timing && media_type == ffi::AVMEDIA_TYPE_VIDEO {
+            if decode_context.time_base.num <= 0 || decode_context.time_base.den <= 0 {
+                bail!("strict video decoder time base is unavailable");
+            }
+            encode_context.set_time_base(decode_context.time_base);
+            output_stream.set_time_base(decode_context.time_base);
             unsafe {
                 (*encode_context.as_mut_ptr()).flags |= ffi::AV_CODEC_FLAG_FRAME_DURATION as i32;
             }
@@ -743,6 +748,12 @@ pub(crate) fn convert_video_file(
             } else {
                 return Err(err);
             }
+        }
+        if strict_video_timing && media_type == ffi::AVMEDIA_TYPE_VIDEO {
+            info!("Strict video timing: stream {} decoder time base {}/{}, encoder time base {}/{}, frame rate {}/{}",
+                stream.index, decode_context.time_base.num, decode_context.time_base.den,
+                encode_context.time_base.num, encode_context.time_base.den,
+                encode_context.framerate.num, encode_context.framerate.den);
         }
         if media_type == ffi::AVMEDIA_TYPE_SUBTITLE {
             sanitize_mov_text_encode_context_header(&mut encode_context);

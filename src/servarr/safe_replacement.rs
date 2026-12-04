@@ -131,7 +131,7 @@ mod media;
 pub(crate) use media::run_internal as run_internal_media_inspection;
 #[cfg(test)]
 use media::{audio_subtitle_payloads, decode_video_and_audio};
-use media::{candidate_audio_properties, media_payloads, probe, source_audio_properties};
+use media::{candidate_decode_properties, media_payloads, probe, source_decode_properties};
 
 fn tag<'a>(stream: &'a Value, key: &str) -> Option<&'a str> {
     stream
@@ -395,7 +395,9 @@ fn compare_decoded_audio(
     }
     for index in 0..source.len() {
         if source_streams[index]["codec_type"].as_str() != Some("audio") {
-            if !source[index].is_null() || !candidate[index].is_null() {
+            if source_streams[index]["codec_type"].as_str() != Some("video")
+                && (!source[index].is_null() || !candidate[index].is_null())
+            {
                 bail!("unexpected decoded audio stream");
             }
             continue;
@@ -449,6 +451,97 @@ fn compare_decoded_audio(
         let delta = (source_samples * candidate_rate - candidate_samples * source_rate).abs();
         if delta * 10 > source_rate * candidate_rate {
             bail!("decoded audio duration changed by more than 100 ms");
+        }
+    }
+    Ok(())
+}
+
+fn compare_video_timing(
+    source: &Value,
+    candidate: &Value,
+    source_decode: &Value,
+    candidate_decode: &Value,
+) -> Result<()> {
+    let source = source.as_array().context("missing source video timing")?;
+    let candidate = candidate
+        .as_array()
+        .context("missing candidate video timing")?;
+    let source_decode = source_decode
+        .as_array()
+        .context("missing source decoded frames")?;
+    let candidate_decode = candidate_decode
+        .as_array()
+        .context("missing candidate decoded frames")?;
+    if source.len() != candidate.len()
+        || source.len() != source_decode.len()
+        || source.len() != candidate_decode.len()
+    {
+        bail!("video packet presentation timing changed: incomplete evidence");
+    }
+    for index in 0..source.len() {
+        let before = &source[index];
+        let after = &candidate[index];
+        if before.is_null() && after.is_null() {
+            continue;
+        }
+        let count = before["count"]
+            .as_u64()
+            .filter(|&n| n > 0)
+            .context("missing source video packet count")?;
+        if after["count"].as_u64() != Some(count)
+            || source_decode[index]["video_frames"].as_u64() != Some(count)
+            || candidate_decode[index]["video_frames"].as_u64() != Some(count)
+            || source_decode[index]["video_pts_sha256"].as_str().is_none()
+            || source_decode[index]["video_pts_sha256"]
+                != candidate_decode[index]["video_pts_sha256"]
+            || before["sha256"].as_str().is_none()
+            || before["sha256"] != after["sha256"]
+            || before["minimum_pts"] != after["minimum_pts"]
+        {
+            bail!(
+                "video packet presentation timing changed: frame count, timestamps or flags differ"
+            );
+        }
+        fn parse(value: &Value, count: u64) -> Result<(i128, i128, &Vec<Value>)> {
+            let base = value["time_base"]
+                .as_array()
+                .filter(|a| a.len() == 2)
+                .context("missing video time base")?;
+            let num = base[0]
+                .as_i64()
+                .filter(|&n| n > 0 && n <= i32::MAX as i64)
+                .context("invalid video time base")?;
+            let den = base[1]
+                .as_i64()
+                .filter(|&n| n > 0 && n <= i32::MAX as i64)
+                .context("invalid video time base")?;
+            if i128::from(num) * 200 > i128::from(den) {
+                bail!("video time base too coarse");
+            }
+            let durations = value["durations"]
+                .as_array()
+                .context("missing video duration evidence")?;
+            if durations.len() as u64 != count {
+                bail!("incomplete video duration evidence");
+            }
+            Ok((i128::from(num), i128::from(den), durations))
+        }
+        let (sn, sd, original) = parse(before, count)?;
+        let (cn, cd, converted) = parse(after, count)?;
+        let tolerance = sn * cd + cn * sd;
+        for (left, right) in original.iter().zip(converted) {
+            let left = left
+                .as_i64()
+                .filter(|&n| n > 0)
+                .context("invalid source video duration")?;
+            let right = right
+                .as_i64()
+                .filter(|&n| n > 0)
+                .context("invalid candidate video duration")?;
+            let delta = (i128::from(left) * sn * cd - i128::from(right) * cn * sd).abs();
+            if delta > tolerance {
+                bail!("video packet presentation timing changed: duration exceeds time-base tolerance");
+            }
         }
     }
     Ok(())
@@ -695,7 +788,7 @@ pub(crate) struct Guard {
     hash: [u8; 32],
     inventory: Value,
     payloads: Value,
-    audio_properties: Value,
+    source_decoded: Value,
     metadata: FileMetadata,
     rollback_uid: u32,
     staging: Option<File>,
@@ -766,7 +859,7 @@ impl Guard {
         // Comparing an inventory with itself also rejects unsupported and ambiguous tracks.
         compare_inventory(&inventory, &inventory)?;
         let payloads = media_payloads(&plan.input_path)?;
-        let audio_properties = source_audio_properties(&plan.input_path)?;
+        let source_decoded = source_decode_properties(&plan.input_path)?;
         if digest(&mut source)? != initial_hash
             || identity(&source.metadata()?) != source_id
             || identity(&fs::symlink_metadata(&plan.input_path)?) != source_id
@@ -866,7 +959,7 @@ impl Guard {
             hash: source_hash,
             inventory,
             payloads,
-            audio_properties,
+            source_decoded,
             metadata: source_metadata,
             rollback_uid,
             staging: None,
@@ -950,33 +1043,31 @@ impl Guard {
         let candidate_hash = digest(&mut candidate)?;
         let candidate_inventory = probe(&plan.temp_output_path)?;
         compare_inventory(&self.inventory, &candidate_inventory)?;
-        let candidate_audio = candidate_audio_properties(&plan.temp_output_path)?;
+        let candidate_decoded = candidate_decode_properties(&plan.temp_output_path)?;
         compare_decoded_audio(
-            &self.audio_properties,
-            &candidate_audio,
+            &self.source_decoded,
+            &candidate_decoded,
             &self.inventory,
             &candidate_inventory,
         )?;
         let candidate_payloads = media_payloads(&plan.temp_output_path)?;
-        for (field, message) in [
-            ("video_timing", "video packet presentation timing changed"),
-            (
-                "audio_subtitle",
-                "subtitle packet content, codec parameters or timing changed",
-            ),
-        ] {
-            let original = self
-                .payloads
-                .get(field)
-                .and_then(Value::as_array)
-                .context("missing source media evidence")?;
-            let candidate = candidate_payloads
-                .get(field)
-                .and_then(Value::as_array)
-                .context("missing candidate media evidence")?;
-            if original != candidate {
-                bail!("{message}");
-            }
+        compare_video_timing(
+            &self.payloads["video_timing"],
+            &candidate_payloads["video_timing"],
+            &self.source_decoded,
+            &candidate_decoded,
+        )?;
+        let original_subtitles = self
+            .payloads
+            .get("audio_subtitle")
+            .and_then(Value::as_array)
+            .context("missing source media evidence")?;
+        let candidate_subtitles = candidate_payloads
+            .get("audio_subtitle")
+            .and_then(Value::as_array)
+            .context("missing candidate media evidence")?;
+        if original_subtitles != candidate_subtitles {
+            bail!("subtitle packet content, codec parameters or timing changed");
         }
         if identity(&candidate.metadata()?) != candidate_id
             || identity(&fs::symlink_metadata(&plan.temp_output_path)?) != candidate_id
@@ -1200,6 +1291,58 @@ mod tests {
             assert!(compare_inventory(&source, &changed).is_err());
             assert!(compare_inventory(&changed, &changed).is_err());
         }
+    }
+
+    #[test]
+    fn video_timing_allows_only_bounded_duration_quantization_and_identical_frames() {
+        let source = serde_json::json!([{"count": 2, "sha256": "unchanged", "minimum_pts": ["0", "1"], "time_base": [1, 1000], "durations": [41, 41]}, null]);
+        let mut candidate = serde_json::json!([{"count": 2, "sha256": "unchanged", "minimum_pts": ["0", "1"], "time_base": [1, 16000], "durations": [672, 656]}, null]);
+        let source_decode =
+            serde_json::json!([{"video_frames": 2, "video_pts_sha256": "same"}, null]);
+        let mut candidate_decode = source_decode.clone();
+        compare_video_timing(&source, &candidate, &source_decode, &candidate_decode).unwrap();
+        candidate[0]["durations"][0] = 689.into();
+        assert!(
+            compare_video_timing(&source, &candidate, &source_decode, &candidate_decode).is_err()
+        );
+        candidate[0]["durations"][0] = 0.into();
+        assert!(
+            compare_video_timing(&source, &candidate, &source_decode, &candidate_decode).is_err()
+        );
+        candidate[0]["durations"][0] = 672.into();
+        candidate_decode[0]["video_frames"] = 1.into();
+        assert!(
+            compare_video_timing(&source, &candidate, &source_decode, &candidate_decode).is_err()
+        );
+        candidate_decode[0]["video_frames"] = 3.into();
+        assert!(
+            compare_video_timing(&source, &candidate, &source_decode, &candidate_decode).is_err()
+        );
+        candidate_decode[0]["video_frames"] = 2.into();
+        candidate_decode[0]["video_pts_sha256"] = "shifted frame".into();
+        assert!(
+            compare_video_timing(&source, &candidate, &source_decode, &candidate_decode).is_err()
+        );
+        candidate_decode[0]["video_pts_sha256"] = "same".into();
+        candidate[0]["sha256"] = "shifted timestamp or changed flags".into();
+        assert!(
+            compare_video_timing(&source, &candidate, &source_decode, &candidate_decode).is_err()
+        );
+        candidate[0]["sha256"] = "unchanged".into();
+        candidate[0]["count"] = 1.into();
+        assert!(
+            compare_video_timing(&source, &candidate, &source_decode, &candidate_decode).is_err()
+        );
+        candidate[0]["count"] = 2.into();
+        candidate[0]["time_base"] = serde_json::json!([1, 100]);
+        assert!(
+            compare_video_timing(&source, &candidate, &source_decode, &candidate_decode).is_err()
+        );
+        candidate[0]["time_base"] = serde_json::json!([1, 16000]);
+        candidate[0]["durations"] = serde_json::json!([672]);
+        assert!(
+            compare_video_timing(&source, &candidate, &source_decode, &candidate_decode).is_err()
+        );
     }
 
     #[test]
@@ -1595,7 +1738,7 @@ mod tests {
 
     #[test]
     fn synthesized_video_start_cannot_hide_packet_pts_changes() {
-        for case in ["identical", "minimum_shift", "later_shift"] {
+        for case in ["identical", "minimum_shift", "later_shift", "dropped_frame"] {
             let Some((root, mut plan, rollback)) = fixture() else {
                 return;
             };
@@ -1643,6 +1786,7 @@ mod tests {
                 }
                 "minimum_shift" => make(&candidate, "setpts=PTS+12/TB"),
                 "later_shift" => make(&candidate, r"setpts=PTS+6/TB+if(gte(N\,5)\,0.1/TB\,0)"),
+                "dropped_frame" => make(&candidate, r"select=not(eq(n\,5)),setpts=PTS+6/TB"),
                 _ => unreachable!(),
             }
             let src_inventory = probe(&source).unwrap();
@@ -1681,6 +1825,10 @@ mod tests {
                     dst["video_timing"][0]["minimum_pts"],
                     serde_json::json!(["6", "1"])
                 );
+            }
+            if case == "dropped_frame" {
+                assert_eq!(src["video_timing"][0]["count"], 10);
+                assert_eq!(dst["video_timing"][0]["count"], 9);
             }
             if case == "identical" {
                 assert_eq!(src["video_timing"], dst["video_timing"]);

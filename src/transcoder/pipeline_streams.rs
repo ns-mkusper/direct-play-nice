@@ -243,11 +243,23 @@ fn drain_video_decoder(
         );
 
         let strict_duration = if stream_processing_context.strict_video_timing {
-            Some(exact_video_frame_duration(
-                frame.duration,
-                stream_processing_context.decode_context.time_base,
-                stream_processing_context.encode_context.time_base,
-            )?)
+            Some(
+                exact_video_frame_duration(
+                    frame.duration,
+                    stream_processing_context.decode_context.time_base,
+                    stream_processing_context.encode_context.time_base,
+                )
+                .with_context(|| {
+                    format!(
+                        "decoded frame duration {} in time base {}/{}; encoder time base {}/{}",
+                        frame.duration,
+                        stream_processing_context.decode_context.time_base.num,
+                        stream_processing_context.decode_context.time_base.den,
+                        stream_processing_context.encode_context.time_base.num,
+                        stream_processing_context.encode_context.time_base.den,
+                    )
+                })?,
+            )
         } else {
             None
         };
