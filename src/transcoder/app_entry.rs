@@ -1265,31 +1265,37 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn strict_matroska_real_conversion_preserves_rollback() {
-        run_unprivileged_conversion(false, false, false, false);
+        run_unprivileged_conversion(false, false, false, false, false);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn strict_subtitle_conversion_is_held_when_not_packet_identical() {
-        run_unprivileged_conversion(true, false, false, false);
+        run_unprivileged_conversion(true, false, false, false, false);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn strict_matroska_intermediate_does_not_overwrite_or_remove_competing_file() {
-        run_unprivileged_conversion(false, true, true, false);
+        run_unprivileged_conversion(false, true, true, false, false);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn strict_matroska_intermediate_is_held_before_conversion() {
-        run_unprivileged_conversion(false, true, false, false);
+        run_unprivileged_conversion(false, true, false, false, false);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn strict_fractional_frame_rate_preserves_rollback() {
-        run_unprivileged_conversion(false, false, false, true);
+        run_unprivileged_conversion(false, false, false, true, false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn strict_b_frame_reorder_preserves_rollback() {
+        run_unprivileged_conversion(false, false, false, true, true);
     }
 
     #[cfg(target_os = "linux")]
@@ -1298,6 +1304,7 @@ mod tests {
         target_mkv: bool,
         competing: bool,
         fractional: bool,
+        b_frames: bool,
     ) {
         use std::os::fd::AsRawFd;
         use std::process::Command;
@@ -1353,6 +1360,9 @@ mod tests {
         if fractional {
             command.env("DPN_TEST_FRACTIONAL_RATE", "1");
         }
+        if b_frames {
+            command.env("DPN_TEST_B_FRAMES", "1");
+        }
         let status = command.args(["--exact", "transcoder::app::app_entry::tests::child_strict_matroska_conversion_is_unprivileged", "--nocapture"])
             .env("DPN_TEST_UNPRIVILEGED_CONVERSION_ROOT", root.path()).status().unwrap();
         assert!(status.success());
@@ -1391,6 +1401,7 @@ mod tests {
         let with_subtitle = std::env::var_os("DPN_TEST_WITH_SUBTITLE").is_some();
         let target_mkv = std::env::var_os("DPN_TEST_TARGET_MKV").is_some();
         let fractional = std::env::var_os("DPN_TEST_FRACTIONAL_RATE").is_some();
+        let b_frames = std::env::var_os("DPN_TEST_B_FRAMES").is_some();
         let mut fixture = Command::new("ffmpeg");
         fixture.args([
             "-v",
@@ -1398,7 +1409,9 @@ mod tests {
             "-f",
             "lavfi",
             "-i",
-            if fractional {
+            if b_frames {
+                "testsrc2=size=64x64:rate=24000/1001:duration=2"
+            } else if fractional {
                 "color=size=64x64:rate=24000/1001:duration=2"
             } else {
                 "color=size=64x64:rate=10:duration=2"
@@ -1432,10 +1445,13 @@ mod tests {
                 "forced",
             ]);
         }
+        if b_frames {
+            fixture.args(["-bf", "3", "-g", "8", "-sc_threshold", "0"]);
+        }
         assert!(fixture
             .args([
                 "-c:v",
-                "mpeg4",
+                if b_frames { "libx264" } else { "mpeg4" },
                 "-c:a",
                 if target_mkv { "aac" } else { "mp2" },
                 "-metadata:s:v:0",
@@ -1588,15 +1604,47 @@ mod tests {
                 inventory["streams"][1]["channels"]
             );
             assert_eq!(output_inventory["streams"][1]["tags"]["language"], "eng");
-            if let Some(source_packets) = original_video_packets {
-                let output_packets = video_packets(&final_path);
+            if let Some(mut source_packets) = original_video_packets {
+                let mut output_packets = video_packets(&final_path);
                 assert_eq!(source_packets.len(), 48);
                 assert_eq!(source_packets.len(), output_packets.len());
+                let seconds =
+                    |value: &serde_json::Value| value.as_str().unwrap().parse::<f64>().unwrap();
+                if b_frames {
+                    assert!(source_packets
+                        .windows(2)
+                        .any(|w| seconds(&w[0]["pts_time"]) > seconds(&w[1]["pts_time"])));
+                    assert_ne!(
+                        source_packets
+                            .iter()
+                            .map(|p| p["pts_time"].clone())
+                            .collect::<Vec<_>>(),
+                        output_packets
+                            .iter()
+                            .map(|p| p["pts_time"].clone())
+                            .collect::<Vec<_>>()
+                    );
+                }
+                let order = |a: &serde_json::Value, b: &serde_json::Value| {
+                    seconds(&a["pts_time"]).total_cmp(&seconds(&b["pts_time"]))
+                };
+                source_packets.sort_by(order);
+                output_packets.sort_by(order);
+                if b_frames {
+                    let key_pts = |packets: &[serde_json::Value]| {
+                        packets
+                            .iter()
+                            .filter(|p| p["flags"].as_str().unwrap().starts_with('K'))
+                            .map(|p| p["pts_time"].clone())
+                            .collect::<Vec<_>>()
+                    };
+                    assert_ne!(key_pts(&source_packets), key_pts(&output_packets));
+                }
                 for (source, output) in source_packets.iter().zip(output_packets.iter()) {
                     assert_eq!(source["pts_time"], output["pts_time"]);
-                    assert_eq!(source["flags"], output["flags"]);
-                    let seconds =
-                        |value: &serde_json::Value| value.as_str().unwrap().parse::<f64>().unwrap();
+                    if !b_frames {
+                        assert_eq!(source["flags"], output["flags"]);
+                    }
                     assert!(
                         (seconds(&source["duration_time"]) - seconds(&output["duration_time"]))
                             .abs()

@@ -178,13 +178,14 @@ field, DPN uses a valid `DURATION` tag only when the start time is near zero. It
 rejects missing or ambiguous timing. Container-level comparisons allow 100
 milliseconds for muxing precision. Each video stream's reported start time must
 match exactly. DPN also compares a SHA-256 fingerprint of every demuxed video
-packet's presentation timestamp and flags, in packet order. For each packet, it
-compares durations within the sum of the source and output time-base ticks. A
+packet's presentation timestamp and non-key flags, sorted by presentation time.
+Keyframe flags may change during re-encoding. For each packet, DPN compares
+durations within the sum of the source and output time-base ticks. A
 video time-base tick larger than five milliseconds is held. The decoded frame
 count must match the packet count in each stream, and both files must have the
 same count and decoded frame presentation timestamps. DPN disables FFmpeg's
-generic timestamp fill-in and packet parsing
-for the packet scan, then normalizes timestamps to exact fractions. Missing or
+generic timestamp fill-in and packet parsing for the packet scan, then
+normalizes timestamps to exact fractions. Missing or
 repeated timestamps, nonpositive durations, discarded packets, and packet side
 data hold the job. DPN holds a file with more than 2,000,000 video packets
 across all streams to bound memory use. Demuxers may still derive timestamps;
