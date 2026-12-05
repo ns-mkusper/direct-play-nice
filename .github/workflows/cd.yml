@@ -76,7 +76,7 @@ jobs:
             target/vcpkg/scripts
             target/vcpkg/triplets
             target/vcpkg/vcpkg
-          key: vcpkg-root-linux-v2-${{ hashFiles('Cargo.toml') }}
+          key: vcpkg-root-linux-v2-${{ hashFiles('Cargo.toml', 'vcpkg-overlays/**') }}
           restore-keys: |
             vcpkg-root-linux-v2-
 
@@ -130,6 +130,11 @@ jobs:
           VCPKG_MAX_CONCURRENCY: 2
           CMAKE_BUILD_PARALLEL_LEVEL: 2
         run: |
+          # A restore-keys hit brings packages built under an older key, and vcpkg keeps
+          # an installed package even when its ABI changed. Rebuild from cached sources.
+          # The cache also omits tracked files such as LICENSE.txt, so restore the checkout.
+          rm -rf target/vcpkg/installed target/vcpkg/packages
+          if [ -d target/vcpkg/.git ]; then git -C target/vcpkg reset --hard -q; fi
           cargo vcpkg --verbose build
 
       - name: Export VCPKG_ROOT
