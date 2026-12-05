@@ -147,7 +147,11 @@ jobs:
           VCPKG_MAX_CONCURRENCY: 2
           CMAKE_BUILD_PARALLEL_LEVEL: 2
           RUSTC_WRAPPER: ${{ env.RUSTC_WRAPPER }}
-        run: cargo vcpkg --verbose build
+        run: |
+          # A restore-keys hit brings packages built under an older key, and vcpkg keeps
+          # an installed package even when its ABI changed. Rebuild from cached sources.
+          rm -rf target/vcpkg/installed target/vcpkg/packages
+          cargo vcpkg --verbose build
 
       - name: Force regenerate rusty_ffmpeg bindings
         run: cargo clean -p rusty_ffmpeg
@@ -350,6 +354,9 @@ jobs:
           VCPKG_MAX_CONCURRENCY: 2
           RUSTC_WRAPPER: ${{ env.RUSTC_WRAPPER }}
         run: |
+          # A restore-keys hit brings packages built under an older key, and vcpkg keeps
+          # an installed package even when its ABI changed. Rebuild from cached sources.
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue target/vcpkg/installed, target/vcpkg/packages
           $maxAttempts = 3
           if (-not (Test-Path "target/vcpkg")) {
             New-Item -ItemType Directory -Path "target/vcpkg" | Out-Null
@@ -556,7 +563,11 @@ jobs:
           VCPKG_MAX_CONCURRENCY: 2
           CMAKE_BUILD_PARALLEL_LEVEL: 2
           RUSTC_WRAPPER: ${{ env.RUSTC_WRAPPER }}
-        run: cargo vcpkg --verbose build
+        run: |
+          # A restore-keys hit brings packages built under an older key, and vcpkg keeps
+          # an installed package even when its ABI changed. Rebuild from cached sources.
+          rm -rf target/vcpkg/installed target/vcpkg/packages
+          cargo vcpkg --verbose build
 
       - name: Force regenerate rusty_ffmpeg bindings
         run: cargo clean -p rusty_ffmpeg

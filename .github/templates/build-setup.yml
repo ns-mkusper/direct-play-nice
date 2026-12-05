@@ -37,4 +37,8 @@
     VCPKG_CMAKE_CONFIGURE_OPTIONS: -Wno-dev -DCMAKE_POLICY_DEFAULT_CMP0174=NEW
     VCPKG_MAX_CONCURRENCY: 2
     CMAKE_BUILD_PARALLEL_LEVEL: 2
-  run: cargo vcpkg --verbose build
+  run: |
+    # A restore-keys hit brings packages built under an older key, and vcpkg keeps
+    # an installed package even when its ABI changed. Rebuild from cached sources.
+    rm -rf target/vcpkg/installed target/vcpkg/packages
+    cargo vcpkg --verbose build
