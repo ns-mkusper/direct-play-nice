@@ -8,6 +8,7 @@ on:
       - '**/*.md'
       - 'docs/**'
       - 'media/**'
+      - '.github/workflows/docs.yml'
 
 concurrency:
   group: docs-${{ github.ref }}
@@ -33,12 +34,15 @@ jobs:
       - name: Check links in Markdown
         uses: lycheeverse/lychee-action@v2.9.0
         with:
-          # Check all Markdown files, skip build dirs
+          # Check all Markdown files, skip build dirs. The excluded sites reject
+          # automated link checkers (403, or a 404 after redirecting bots).
           args: >-
             --no-progress --verbose --max-concurrency 4
             --exclude-path target
             --exclude-path vendor
             --exclude-path tmp_crates
+            --exclude '^https://www\.intel\.com/content/www/us/en/docs/onevpl/'
+            --exclude '^https://developer\.roku\.com/docs/specs/'
             '**/*.md'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
