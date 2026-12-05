@@ -92,7 +92,7 @@ jobs:
             target/vcpkg/scripts
             target/vcpkg/triplets
             target/vcpkg/vcpkg
-          key: vcpkg-root-linux-v2-${{ hashFiles('Cargo.toml') }}
+          key: vcpkg-root-linux-v2-${{ hashFiles('Cargo.toml', 'vcpkg-overlays/**') }}
           restore-keys: |
             vcpkg-root-linux-v2-
 
@@ -280,7 +280,7 @@ jobs:
             target/vcpkg/triplets
             target/vcpkg/vcpkg
             target/vcpkg/vcpkg.exe
-          key: vcpkg-root-windows-v3-${{ hashFiles('Cargo.toml') }}
+          key: vcpkg-root-windows-v3-${{ hashFiles('Cargo.toml', 'vcpkg-overlays/**') }}
           restore-keys: |
             vcpkg-root-windows-v3-
 
@@ -387,7 +387,7 @@ jobs:
             target/vcpkg/triplets
             target/vcpkg/vcpkg
             target/vcpkg/vcpkg.exe
-          key: vcpkg-root-windows-v3-${{ hashFiles('Cargo.toml') }}
+          key: vcpkg-root-windows-v3-${{ hashFiles('Cargo.toml', 'vcpkg-overlays/**') }}
 
       - name: Force regenerate rusty_ffmpeg bindings
         run: cargo clean -p rusty_ffmpeg
@@ -501,7 +501,7 @@ jobs:
             target/vcpkg/scripts
             target/vcpkg/triplets
             target/vcpkg/vcpkg
-          key: vcpkg-root-linux-v2-${{ hashFiles('Cargo.toml') }}
+          key: vcpkg-root-linux-v2-${{ hashFiles('Cargo.toml', 'vcpkg-overlays/**') }}
           restore-keys: |
             vcpkg-root-linux-v2-
 
