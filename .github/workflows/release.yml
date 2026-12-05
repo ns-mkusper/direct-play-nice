@@ -202,7 +202,9 @@ jobs:
         run: |
           # A restore-keys hit brings packages built under an older key, and vcpkg keeps
           # an installed package even when its ABI changed. Rebuild from cached sources.
+          # The cache also omits tracked files such as LICENSE.txt, so restore the checkout.
           rm -rf target/vcpkg/installed target/vcpkg/packages
+          if [ -d target/vcpkg/.git ]; then git -C target/vcpkg reset --hard -q; fi
           set -euo pipefail
           for attempt in 1 2 3; do
             if cargo vcpkg --verbose build; then

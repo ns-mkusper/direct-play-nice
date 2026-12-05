@@ -150,7 +150,9 @@ jobs:
         run: |
           # A restore-keys hit brings packages built under an older key, and vcpkg keeps
           # an installed package even when its ABI changed. Rebuild from cached sources.
+          # The cache also omits tracked files such as LICENSE.txt, so restore the checkout.
           rm -rf target/vcpkg/installed target/vcpkg/packages
+          if [ -d target/vcpkg/.git ]; then git -C target/vcpkg reset --hard -q; fi
           cargo vcpkg --verbose build
 
       - name: Force regenerate rusty_ffmpeg bindings
@@ -356,7 +358,9 @@ jobs:
         run: |
           # A restore-keys hit brings packages built under an older key, and vcpkg keeps
           # an installed package even when its ABI changed. Rebuild from cached sources.
+          # The cache also omits tracked files such as LICENSE.txt, so restore the checkout.
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue target/vcpkg/installed, target/vcpkg/packages
+          if (Test-Path target/vcpkg/.git) { git -C target/vcpkg reset --hard -q }
           $maxAttempts = 3
           if (-not (Test-Path "target/vcpkg")) {
             New-Item -ItemType Directory -Path "target/vcpkg" | Out-Null
@@ -566,7 +570,9 @@ jobs:
         run: |
           # A restore-keys hit brings packages built under an older key, and vcpkg keeps
           # an installed package even when its ABI changed. Rebuild from cached sources.
+          # The cache also omits tracked files such as LICENSE.txt, so restore the checkout.
           rm -rf target/vcpkg/installed target/vcpkg/packages
+          if [ -d target/vcpkg/.git ]; then git -C target/vcpkg reset --hard -q; fi
           cargo vcpkg --verbose build
 
       - name: Force regenerate rusty_ffmpeg bindings
