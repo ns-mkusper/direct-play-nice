@@ -36,7 +36,7 @@ jobs:
           components: clippy
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@v2.90.3
+        uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-audit
 
@@ -144,7 +144,7 @@ jobs:
         run: cargo audit
 
       - name: Install git-cliff
-        uses: taiki-e/install-action@v2.90.3
+        uses: taiki-e/install-action@v2.90.11
         with:
           tool: git-cliff
 
