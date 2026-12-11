@@ -52,7 +52,7 @@ jobs:
 
       - name: Run release-plz update preview
         if: steps.changes.outputs.enforce == 'true'
-        uses: release-plz/action@v0.5.148
+        uses: release-plz/action@v0.5.149
         with:
           command: update
         env:

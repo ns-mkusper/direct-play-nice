@@ -65,7 +65,7 @@ jobs:
 
       - name: Install cargo-audit
         if: matrix.toolchain == 'stable'
-        uses: taiki-e/install-action@v2.90.3
+        uses: taiki-e/install-action@v2.90.13
         with:
           tool: cargo-audit
 
