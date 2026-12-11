@@ -31,7 +31,7 @@ jobs:
         with:
           toolchain: stable
       - name: Install cargo-audit
-        uses: taiki-e/install-action@v2.90.3
+        uses: taiki-e/install-action@v2.90.13
         with:
           tool: cargo-audit
       - name: Run cargo audit

@@ -36,7 +36,7 @@ jobs:
           components: clippy
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@v2.90.3
+        uses: taiki-e/install-action@v2.90.13
         with:
           tool: cargo-audit
 
@@ -144,7 +144,7 @@ jobs:
         run: cargo audit
 
       - name: Install git-cliff
-        uses: taiki-e/install-action@v2.90.3
+        uses: taiki-e/install-action@v2.90.13
         with:
           tool: git-cliff
 
@@ -162,7 +162,7 @@ jobs:
         run: rm -f RELEASE_NOTES.md
 
       - name: Run release-plz (update)
-        uses: release-plz/action@v0.5.148
+        uses: release-plz/action@v0.5.149
         with:
           command: update
         env:
@@ -191,7 +191,7 @@ jobs:
 
       - name: Run release-plz (release)
         id: release-plz-release
-        uses: release-plz/action@v0.5.148
+        uses: release-plz/action@v0.5.149
         with:
           command: release
         env:
