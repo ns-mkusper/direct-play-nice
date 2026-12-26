@@ -132,6 +132,18 @@ fn ppocr_detect_params_from_env() -> PpOcrDetectParams {
 }
 
 impl SubtitleConverter for PpOcrEngine {
+    fn recognize_pgs_object(
+        &mut self,
+        bitmap: &crate::subtitle_ocr::pgs_lines::RgbaBitmap,
+        language: &str,
+    ) -> Result<Option<Vec<crate::subtitle_ocr::pgs_lines::PgsLine>>> {
+        let profile = rec_profile_for_language(language);
+        if !self.pgs.supports(profile) {
+            return Ok(None);
+        }
+        self.pgs.recognize(bitmap, profile)
+    }
+
     fn supports_bitmap_line_recognition(&self, language: &str) -> bool {
         self.experimental_lines
             .get(rec_profile_for_language(language))
@@ -182,6 +194,7 @@ impl SubtitleConverter for PpOcrEngine {
             korean_ocr,
             cjk_ocr,
             experimental_lines: _,
+            pgs: _,
             variant,
         } = self;
         let rec_profile = rec_profile_for_language(language);

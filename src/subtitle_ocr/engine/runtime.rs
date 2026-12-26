@@ -173,6 +173,7 @@ impl PpOcrEngine {
             models.cls.display(),
             models.rec.display()
         );
+        let pgs = super::pgs::PgsObjectOcr::load(model_dir, latin_rec.as_deref());
         let policy = bitmap_line_policy_from_env()?;
         let line_models = audited_line_models(
             policy,
@@ -262,6 +263,7 @@ impl PpOcrEngine {
             korean_ocr,
             cjk_ocr,
             experimental_lines,
+            pgs,
             variant,
         })
     }

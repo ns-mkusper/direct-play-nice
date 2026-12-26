@@ -32,6 +32,55 @@ For official GPU architecture/provider references and compatibility links, see
   streams in other languages are dropped from MP4 output, so this trades those
   tracks for speed; untagged streams are always OCR'd. Off by default.
 
+## PGS line pipeline
+
+Blu-ray (PGS) subtitles in English and other Latin-script languages go through
+a line pipeline instead of the text detector. It is on by default when the
+PP-OCR engine is in use; set `DPN_OCR_PGS_LINES=off` to fall back to the
+detector route below.
+
+1. Each PGS composition object is recognized on its own, with its position.
+2. The object is rendered to an ink image twice: once from fill luminance and
+   once from fill colour, where the fill is the colour deep inside the strokes
+   and the outline is the colour that touches transparency. The second render
+   handles signs whose outline is brighter than their fill. When the two
+   renders differ, the one that recovers at least as much text with higher
+   confidence wins.
+3. Spatially separate parts of an object are straightened independently when
+   they sit at different angles (signs at up to ±60°).
+4. Glyphs are grouped into lines by their vertical centre at the line's own
+   scale, so descenders that reach into the next line no longer merge two
+   lines. Punctuation and i-dots join the line of the nearest glyph. Each line
+   is cut out with only its own pixels.
+5. Each line is read twice by the PP-OCRv5 recognizer (English:
+   `en_PP-OCRv5_rec_mobile_ir9.onnx`, other Latin-script languages:
+   `latin_PP-OCRv5_rec_mobile_ir9.onnx`): once as is and once stretched
+   horizontally by 1.25, which keeps double letters apart. The more confident
+   reading is kept.
+6. Runs of dots are counted in the image and restore ellipses that the
+   recognizer shortens. In English, standalone `l`/`I` confusions (`l'm`,
+   `ls`) are corrected.
+7. Results are cached per worker by object bitmap, so openings, endings and
+   persistent signs are read once and come out identical in every episode.
+
+The English model is provisioned like the Latin one: the upstream file is
+downloaded, checked against its pinned SHA-256, and only its IR version is
+lowered for ONNX Runtime 1.16. Tesseract, word-crop segmentation and the
+English de-gluing heuristics are not used on this route.
+
+### Signs
+
+On-screen signs (text that is rotated, off-centre, a different size, or at the
+top of the screen in a different colour from the dialogue) are kept apart from
+dialogue:
+
+- The SRT sidecar has separate sign cues with their own timing. A sign that
+  stays on screen across several lines of dialogue is one cue, not repeated
+  inside each dialogue cue.
+- An MP4 `mov_text` track shows one sample at a time, so the muxed track is
+  sliced at every cue boundary. While a sign is on screen, its text is shown
+  above the current dialogue.
+
 ## OCR flow
 
 Bitmap subtitle OCR runs as a side pass after the main media streams are planned.
@@ -104,6 +153,9 @@ Default model filenames:
 Optional profile rec models are also auto-provisioned (downloaded on first use
 if missing in the model directory):
 
+- `en_PP-OCRv5_rec_mobile_ir9.onnx` (PGS line pipeline, English)
+- `latin_PP-OCRv5_rec_mobile_ir9.onnx` (PGS line pipeline, other Latin-script
+  languages)
 - `latin_PP-OCRv3_rec_mobile.onnx`
 - `japan_PP-OCRv4_rec_mobile.onnx`
 - `korean_PP-OCRv4_rec_mobile.onnx`

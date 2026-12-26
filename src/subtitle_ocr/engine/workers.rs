@@ -6,7 +6,7 @@
 use anyhow::{anyhow, Context, Result};
 use log::{info, warn};
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -431,6 +431,12 @@ pub(in crate::subtitle_ocr) fn log_ocr_stream_progress(completed: usize, total: 
     );
 }
 
+/// Path of the sidecar variant (separate, possibly overlapping sign cues) of an
+/// OCR subtitle file.
+pub(in crate::subtitle_ocr) fn sidecar_source_path(subtitle_path: &Path) -> PathBuf {
+    subtitle_path.with_extension("sidecar.srt")
+}
+
 /// Writes OCR outputs to disk and converts task outputs into mux-ready subtitle tracks.
 pub(in crate::subtitle_ocr) fn finalize_ocr_outputs(
     outputs: Vec<OcrTaskOutput>,
@@ -448,6 +454,13 @@ pub(in crate::subtitle_ocr) fn finalize_ocr_outputs(
         }
 
         match ocr_format {
+            OcrFormat::Srt if crate::subtitle_ocr::sign_layout::has_signs(&output.cues) => {
+                // MP4 text tracks show one sample at a time: mux a flattened
+                // copy, and keep separate sign cues for the SRT sidecar.
+                let flat = crate::subtitle_ocr::sign_layout::flatten_for_mux(&output.cues);
+                write_srt(&output.subtitle_path, &flat)?;
+                write_srt(&sidecar_source_path(&output.subtitle_path), &output.cues)?;
+            }
             OcrFormat::Srt => write_srt(&output.subtitle_path, &output.cues)?,
             OcrFormat::Ass => write_ass(&output.subtitle_path, &output.cues, video_dimensions)?,
         }
