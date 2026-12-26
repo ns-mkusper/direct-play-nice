@@ -36,6 +36,8 @@ pub struct Config {
     pub primary_video_criteria: Option<PrimaryVideoCriteria>,
     pub servarr_output_extension: Option<String>,
     pub servarr_output_suffix: Option<String>,
+    pub servarr_rollback_dir: Option<std::path::PathBuf>,
+    pub servarr_strict_preservation: Option<bool>,
     pub servarr_language_audit: Option<bool>,
     pub servarr_language_audit_scope: Option<ServarrLanguageAuditScope>,
     pub servarr_language_audit_lookback_days: Option<u32>,

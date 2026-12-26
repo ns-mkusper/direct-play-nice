@@ -86,6 +86,151 @@ under the `.bak` name; rename it back by hand.
 
 Already-compatible inputs produce no output and are left in place.
 
+### Optional strict replacement guard
+
+On Linux, set both options to enable a more conservative replacement path:
+
+```toml
+servarr_strict_preservation = true
+servarr_rollback_dir = "/mnt/data4/dpn-rollbacks"
+```
+
+You can also pass `--servarr-strict-preservation` and
+`--servarr-rollback-dir DIR`. Create the directory first and ensure that it is
+outside every Plex and Servarr library root. The guard does not discover library
+roots. It requires a path below `/mnt/data4`, with no symlink components, and
+accepts local ext4, XFS, and Btrfs filesystems only. The guard uses DPN's linked
+FFmpeg libraries for inventory and decoding; it does not run `ffmpeg` or
+`ffprobe`. DPN must be able to start its own executable for each inspection;
+otherwise it holds the job. A hung decoder can still hold the job and its locks.
+Other features, such as the bitmap OCR remux fallback, may invoke an external
+`ffmpeg`.
+The DPN process does not require root or `CAP_SYS_ADMIN`. Leave both options
+unset for the existing replacement policy.
+
+Before conversion, DPN locks the source inode and its directory against other
+guarded DPN jobs. It also creates a rollback before checking whether an input
+is already compatible, so a skipped job can leave a rollback. It copies the
+original into a unique file in the rollback directory, verifies its SHA-256
+hash, and syncs the copy and directory. It preserves the group, mode, access
+time, and modification time on both the copy and the output. It also copies and
+verifies the ACLs and extended attributes visible to the service account. It
+preserves the owner when possible. If changing to the original owner is denied,
+DPN may retain the service UID only when all three mode permission classes are
+equal, no special mode bits or visible non-user xattrs are present, and the
+original group can be preserved. The copy and output must have the same verified
+UID. Otherwise the job fails. The manifest records the original and rollback UID
+and the expected output UID.
+
+Equal mode classes preserve ordinary mode-bit read, write, and execute access,
+not ownership privileges: the new owner can change permissions and attributes.
+Hidden attributes, external access policies, ownership-based applications, and
+quota accounting can also behave differently. Review these consequences before
+using this fallback. DPN records the metadata and original change time in a
+synced JSON file.
+
+Linux can hide privileged attributes such as `trusted.*` from the service
+account. DPN cannot assure that those hidden attributes are preserved. It also
+cannot preserve inode change time (`ctime`) or creation time (`birthtime`).
+
+DPN rejects existing staging or output files. It creates the staging file
+exclusively without following symlinks, then gives FFmpeg a path to the open file
+descriptor. Before promotion, it checks that the staging path still names that
+file. This requires a usable `/proc/self/fd` on Linux. DPN also compares the
+container metadata, streams, and chapters. It fully decodes every source and
+candidate audio and video stream with single-threaded linked FFmpeg decoders.
+It rejects decoder errors, corrupt frames, and error-level
+FFmpeg messages. For audio, it compares track metadata, language, channel count
+and decoded duration within 100 milliseconds. It also checks decoded audio
+presentation times throughout each track. Each track must have continuous,
+ordered coverage within two milliseconds or twice its time-base tick, whichever
+is larger. A tick larger than five milliseconds is held. The source and output
+start times must be within 20 milliseconds, and their end times within 30
+milliseconds. Missing or ambiguous timestamps hold the job. These limits may
+hold otherwise playable files. Audio packet bytes need not match,
+so DPN can accept a re-encode. These checks do not prove that the audio content
+is equivalent; even a different tone can pass. Each inspection runs in a separate
+DPN process, so unrelated FFmpeg errors in the main process do not affect it.
+For each subtitle stream, DPN compares a SHA-256 fingerprint of the codec
+configuration, time base, ordered packet bytes, timestamps, durations and flags.
+Stream positions must also match. Subtitle packet side data is not supported.
+For example, a SubRip-to-`mov_text` conversion is held rather than assumed to
+preserve the text. Missing presentation timestamps and unknown audio packet
+side data also hold the job.
+DPN compares display matrices and supported
+mastering-display and content-light metadata exactly. It holds unknown or
+invalid stream side data rather than ignoring it. For MOV and MP4, it also
+holds the job when FFmpeg reports duplicate or unsupported HDR boxes. This
+warning-based check requires libavformat 62.3.100 or 62.12.102; other versions
+are held. FFmpeg may discard metadata without a recognized warning, so this
+check does not prove that all malformed metadata is detected. Finally,
+it checks the original's identity and hash again. Source tags must be preserved
+except for encoder identifiers and stream `DURATION` tags. DPN checks stream
+timing separately. For Matroska audio and video streams, DPN also permits
+omitting or changing a specifically marked mkvmerge statistics set: `BPS`,
+`NUMBER_OF_FRAMES`, `NUMBER_OF_BYTES`, `_STATISTICS_TAGS`,
+`_STATISTICS_WRITING_APP` and `_STATISTICS_WRITING_DATE_UTC`, including their
+`-eng` variants. These describe the old encoding and its statistics writer,
+not the new stream. The marker, writer and numeric fields must identify the
+recognized set. A `DURATION-eng` tag may be omitted or changed only when it
+matches the source `DURATION`. Other tags remain required. For an audio track
+in the same stream position in a
+recognized MP4 brand, a missing `title` can match an identical, nonempty `name`
+value. For strict MP4 output, DPN supplies an audio `name` as the muxer's `title`
+when no title is present, so the muxer can write the track name. An existing
+title is never replaced. Libavformat 62.3.100 (FFmpeg 8.0) does not expose MP4
+track `name` tags, so strict mode holds all MOV/MP4 sources with that version
+before conversion. Libavformat 62.12.102 (FFmpeg 8.1.2) exposes these tags and
+is the only version audited for this check. The
+`handler_name`, including its absence, must be unchanged; all other
+source tags must still match. Conflicting output `title` and `name` values are
+rejected. This check does not establish how Plex will display a track name. DPN
+retains the rollback and metadata files after
+success and logs the rollback path. A `.partial` file is not a verified rollback.
+DPN may leave one after a failed copy. For Matroska streams without a duration
+field, DPN uses a valid `DURATION` tag only when the start time is near zero. It
+rejects missing or ambiguous timing. Container-level comparisons allow 100
+milliseconds for muxing precision. Each video stream's reported start time must
+match exactly. DPN also compares a SHA-256 fingerprint of every demuxed video
+packet's presentation timestamp and non-key flags, sorted by presentation time.
+Keyframe flags may change during re-encoding. For each packet, DPN compares
+durations within the sum of the source and output time-base ticks. A
+video time-base tick larger than five milliseconds is held. The decoded frame
+count must match the packet count in each stream, and both files must have the
+same count and decoded frame presentation timestamps. DPN disables FFmpeg's
+generic timestamp fill-in and packet parsing for the packet scan, then
+normalizes timestamps to exact fractions. Missing or
+repeated timestamps, nonpositive durations, discarded packets, and packet side
+data hold the job. DPN holds a file with more than 2,000,000 video packets
+across all streams to bound memory use. Demuxers may still derive timestamps;
+matching packet timing and frame timestamps does not prove that decoded frame
+content is equivalent or that playback stays in sync. Subtitle packet timing
+must also match exactly.
+
+A failed verification may leave a staging file and block a later run. DPN does
+not automatically remove it: even with an exclusively created file, a
+competing writer can replace its pathname. Strict mode does not retry failed
+conversions or remove conversion intermediates by pathname. It holds Matroska conversions
+that require an intermediate file instead. It does not run subtitle OCR: bitmap
+subtitles are held by the guard. Stop competing writers and inspect the named
+path before removing anything manually.
+
+The guard rejects ambiguous streams, bitmap subtitles, attachments, attached
+pictures, unavailable or ambiguous timing, and unsupported stream types. It also
+rejects language checking, retagging, language audits, and OCR sidecar writes
+when these options are enabled. Some otherwise valid jobs will therefore be
+held for manual review. FFmpeg can only detect errors that its decoders report;
+a successful decode does not prove that the output matches the original. Text
+subtitle content is not decoded or compared semantically. Bitmap subtitles are
+held rather than treated as equivalent to OCR text.
+
+The locks are advisory and do not stop other programs. An external writer can
+still change a path after the final checks. If a filesystem error occurs after
+promotion, DPN may report an error even though the output was already promoted;
+use the retained rollback to recover. Do not enable the guard while other programs
+are writing the same files. Validate the intended filesystem and permissions
+before enabling it in production.
+
 ### Dry run
 
 `--dry-run` (or `dry_run = true` in the config file) prints the plan for each
