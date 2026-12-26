@@ -1023,7 +1023,12 @@ fn ocr_ink(ink: &Ink, english: bool, rec: &mut Recognize<'_>) -> Result<Vec<PgsL
     }
     let mut out = Vec::new();
     for (ri, (rx, ry, sub)) in regs.iter().enumerate() {
-        for mut line in ocr_region(sub, english, rec)? {
+        let lines = ocr_region(sub, english, rec)?;
+        if is_scrap(&lines) {
+            // Text set along a curve or broken decoration reads as letter scraps.
+            continue;
+        }
+        for mut line in lines {
             // Boxes of rotated regions are approximate (region bounds).
             if line.angle != 0.0 {
                 line.bbox = (0, 0, sub.w as i32, sub.h as i32);
@@ -1037,6 +1042,14 @@ fn ocr_ink(ink: &Ink, english: bool, rec: &mut Recognize<'_>) -> Result<Vec<PgsL
         }
     }
     Ok(out)
+}
+
+/// Three or more segments that each hold at most two letters or digits.
+fn is_scrap(lines: &[PgsLine]) -> bool {
+    lines.len() >= 3
+        && lines
+            .iter()
+            .all(|l| l.text.chars().filter(|c| c.is_alphanumeric()).count() <= 2)
 }
 
 fn char_count(lines: &[PgsLine]) -> usize {
@@ -1325,6 +1338,26 @@ mod tests {
             exact as f32 >= min_exact * total as f32,
             "exact {exact}/{total}"
         );
+    }
+
+    #[test]
+    fn letter_scraps_are_dropped_but_short_dialogue_is_kept() {
+        let line = |t: &str| PgsLine {
+            text: t.into(),
+            confidence: 0.9,
+            bbox: (0, 0, 1, 1),
+            line_key: 0,
+            line_height: 10.0,
+            angle: 0.0,
+        };
+        assert!(is_scrap(&[
+            line("t F"),
+            line("e i"),
+            line("dg"),
+            line("Fi")
+        ]));
+        assert!(!is_scrap(&[line("- Oh!"), line("- No!")]));
+        assert!(!is_scrap(&[line("Hi"), line("Fidget"), line("ok")]));
     }
 
     #[test]
