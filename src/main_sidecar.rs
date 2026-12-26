@@ -188,7 +188,8 @@ pub(super) fn write_ocr_srt_sidecars(
             *count
         };
         let sidecar_path = sidecar_path_for_track(&output_path, &language, occurrence);
-        fs::copy(&track.subtitle_path, &sidecar_path).with_context(|| {
+        let source = subtitle_ocr::sidecar_source_for(&track.subtitle_path);
+        fs::copy(&source, &sidecar_path).with_context(|| {
             format!(
                 "writing OCR sidecar '{}' from '{}'",
                 sidecar_path.display(),

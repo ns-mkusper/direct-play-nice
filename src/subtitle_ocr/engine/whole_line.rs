@@ -139,6 +139,22 @@ impl ExperimentalLineRecognizer {
         }
     }
 
+    /// Recognizes one line with its width scaled by `stretch` before the
+    /// recognizer's resize (values above 1 keep repeated letters apart).
+    pub(in crate::subtitle_ocr) fn recognize_stretched(
+        &mut self,
+        crop: &RgbImage,
+        stretch: f32,
+    ) -> Result<RecognizedLine> {
+        if self.recognizer.is_none() {
+            self.recognizer = Some(WholeLineRecognizer::from_audited_bytes(
+                &self.audited_model,
+            )?);
+        }
+        let recognizer = self.recognizer.as_mut().expect("recognizer initialized");
+        recognizer.recognize_once_stretched(crop, stretch)
+    }
+
     /// Recognizes one line; `allow_probe` enables the padded spacing probe.
     pub(in crate::subtitle_ocr) fn recognize_with_spacing_probe(
         &mut self,
@@ -232,6 +248,32 @@ impl WholeLineRecognizer {
             let (result, alignments) = self.recognize_once(padded, true)?;
             Ok((result, alignments.context("alignment requested")?))
         }))
+    }
+
+    fn recognize_once_stretched(
+        &mut self,
+        crop: &RgbImage,
+        stretch: f32,
+    ) -> Result<RecognizedLine> {
+        let base = resized_width(crop.width(), crop.height())?;
+        let width = ((base as f32 * stretch) as u32).clamp(1, MAX_RESIZED_WIDTH);
+        self.run_resized(crop, width)
+    }
+
+    fn run_resized(&mut self, crop: &RgbImage, width: u32) -> Result<RecognizedLine> {
+        let resized =
+            image::imageops::resize(crop, width, HEIGHT, image::imageops::FilterType::Triangle);
+        let array = OcrUtils::substract_mean_normalize(&resized, &MEAN, &NORM);
+        let tensor = Tensor::from_array(array)?;
+        let outputs = self
+            .session
+            .run(inputs![self.input_name.clone() => tensor])?;
+        let (_, output) = outputs
+            .iter()
+            .next()
+            .ok_or_else(|| anyhow!("recognizer produced no output"))?;
+        let (shape, data) = output.try_extract_tensor::<f32>()?;
+        decode_output(shape, data, &self.dictionary)
     }
 
     fn recognize_once(
