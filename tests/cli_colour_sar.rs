@@ -228,3 +228,24 @@ fn hdr_transfer_is_not_carried_onto_reencoded_output() {
     assert_ne!(p["color_transfer"], "smpte2084");
     assert_ne!(p["color_primaries"], "bt2020");
 }
+
+#[test]
+fn bt2020_sdr_source_converts_without_bt2020_tags() {
+    common::ensure_ffmpeg_present();
+    let tmp = TempDir::new().unwrap();
+    let src = input(&tmp, "wide.mkv");
+    fixture(
+        "testsrc2=size=1280x720:rate=24:duration=1",
+        &[
+            "-vf",
+            "format=yuv420p10le,setparams=range=tv:colorspace=bt2020nc:color_primaries=bt2020:color_trc=bt2020-12",
+            "-c:v",
+            "ffv1",
+        ],
+        &src,
+    );
+    assert_eq!(probe(&src)["color_primaries"], "bt2020");
+    let out = input(&tmp, "out.mp4");
+    convert(&src, &out);
+    assert_ne!(probe(&out)["color_primaries"], "bt2020");
+}

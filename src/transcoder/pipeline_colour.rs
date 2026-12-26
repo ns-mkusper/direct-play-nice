@@ -176,16 +176,7 @@ pub(crate) fn apply_output_colour(
         par.chroma_location,
         ffi::AVCHROMA_LOC_UNSPECIFIED,
     );
-    // DPN does not tone map, so an HDR source becomes 8-bit SDR-range H.264 or
-    // HEVC. Carrying PQ/HLG and BT.2020 tags over would ask displays to switch
-    // to HDR for a stream that is not HDR10/HLG, so leave them unset as before.
-    let hdr = matches!(trc, ffi::AVCOL_TRC_SMPTE2084 | ffi::AVCOL_TRC_ARIB_STD_B67);
-    let (primaries, trc) = if hdr {
-        debug!("HDR source re-encoded without tone mapping; not tagging output as HDR");
-        (ffi::AVCOL_PRI_UNSPECIFIED, ffi::AVCOL_TRC_UNSPECIFIED)
-    } else {
-        (primaries, trc)
-    };
+    let (primaries, trc) = output_primaries_and_transfer(primaries, trc);
     let matrix = resolved_matrix(colorspace, decode_context.height.max(par.height));
     unsafe {
         let enc = encode_context.as_mut_ptr();
@@ -199,6 +190,24 @@ pub(crate) fn apply_output_colour(
         "Output colour: matrix {} (source tag {}), primaries {}, trc {}, limited range",
         matrix, colorspace, primaries, trc
     );
+}
+
+/// Primaries and transfer to tag the encoder with. The encoder always receives
+/// 8-bit `yuv420p`, and DPN neither tone maps nor gamut maps. PQ/HLG tags would
+/// ask displays to switch to HDR, and BT.2020 primaries are not defined for
+/// 8-bit samples (output validation rejects both), so for those sources the
+/// output carries neither, as before for HDR.
+fn output_primaries_and_transfer(
+    primaries: ffi::AVColorPrimaries,
+    trc: ffi::AVColorTransferCharacteristic,
+) -> (ffi::AVColorPrimaries, ffi::AVColorTransferCharacteristic) {
+    let hdr = matches!(trc, ffi::AVCOL_TRC_SMPTE2084 | ffi::AVCOL_TRC_ARIB_STD_B67);
+    if hdr || primaries == ffi::AVCOL_PRI_BT2020 {
+        debug!("HDR or BT.2020 source re-encoded to 8-bit without tone or gamut mapping; not tagging output primaries or transfer");
+        (ffi::AVCOL_PRI_UNSPECIFIED, ffi::AVCOL_TRC_UNSPECIFIED)
+    } else {
+        (primaries, trc)
+    }
 }
 
 fn valid_ratio(r: ffi::AVRational) -> bool {
@@ -279,6 +288,35 @@ mod tests {
         assert_eq!(
             sws_colorspace(ffi::AVCOL_SPC_BT2020_NCL),
             ffi::SWS_CS_BT2020 as i32
+        );
+    }
+
+    #[test]
+    fn hdr_and_bt2020_sources_are_not_tagged_on_8_bit_output() {
+        let unset = (ffi::AVCOL_PRI_UNSPECIFIED, ffi::AVCOL_TRC_UNSPECIFIED);
+        assert_eq!(
+            output_primaries_and_transfer(ffi::AVCOL_PRI_BT2020, ffi::AVCOL_TRC_SMPTE2084),
+            unset
+        );
+        assert_eq!(
+            output_primaries_and_transfer(ffi::AVCOL_PRI_BT709, ffi::AVCOL_TRC_ARIB_STD_B67),
+            unset
+        );
+        assert_eq!(
+            output_primaries_and_transfer(ffi::AVCOL_PRI_BT2020, ffi::AVCOL_TRC_BT2020_12),
+            unset
+        );
+        assert_eq!(
+            output_primaries_and_transfer(ffi::AVCOL_PRI_BT2020, ffi::AVCOL_TRC_BT709),
+            unset
+        );
+        assert_eq!(
+            output_primaries_and_transfer(ffi::AVCOL_PRI_BT709, ffi::AVCOL_TRC_BT709),
+            (ffi::AVCOL_PRI_BT709, ffi::AVCOL_TRC_BT709)
+        );
+        assert_eq!(
+            output_primaries_and_transfer(ffi::AVCOL_PRI_SMPTE170M, ffi::AVCOL_TRC_SMPTE170M),
+            (ffi::AVCOL_PRI_SMPTE170M, ffi::AVCOL_TRC_SMPTE170M)
         );
     }
 
