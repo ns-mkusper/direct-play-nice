@@ -1,0 +1,18 @@
+--- a/include/compat/msvc/stdatomic.h
++++ b/include/compat/msvc/stdatomic.h
+@@ -32,7 +32,14 @@
+ #pragma warning(push)
+ #pragma warning(disable:4067)    /* newline for __has_include_next */
+ 
+-#if defined(__clang__) && __has_include_next(<stdatomic.h>)
++/* MSVC 14.52+ evaluates both sides of && in #if and rejects the unknown
++ * __has_include_next, so only ask clang-cl. */
++#if defined(__clang__)
++#  if __has_include_next(<stdatomic.h>)
++#    define DAV1D_CLANG_STDATOMIC 1
++#  endif
++#endif
++#if defined(DAV1D_CLANG_STDATOMIC)
+    /* use the clang stdatomic.h with clang-cl*/
+ #  include_next <stdatomic.h>
+ #else /* ! stdatomic.h */

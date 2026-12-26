@@ -5,6 +5,10 @@ CI, the Docker image, and the documented local build set `VCPKG_OVERLAY_PORTS`
 to this directory. Refresh a copy from the pinned vcpkg commit in `Cargo.toml`
 when the pin moves, then re-apply the changes described here.
 
+- `dav1d`: applies `0001-msvc-stdatomic-has-include-next.patch`. MSVC 14.52
+  (Visual Studio 18) evaluates `__has_include_next` in dav1d's MSVC
+  `stdatomic.h` shim even when the clang check before it is false, and fails
+  to compile. Drop the patch once the pinned dav1d release guards it.
 - `x264`: fetches the archive from the GitHub mirror; code.videolan.org answers
   archive downloads with an anti-bot page.
 - `ffmpeg`:
