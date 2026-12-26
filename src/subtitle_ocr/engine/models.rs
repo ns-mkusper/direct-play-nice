@@ -59,6 +59,20 @@ pub(in crate::subtitle_ocr) const PPOCR_V5_EN_REC_MODEL: ModelSpec = ModelSpec {
     sha256: "640E323AC1A4DA562EDDD2A3963B4E1336686F898113983122D76D24DC3AFCFE",
 };
 
+/// Upstream (IR v10) checksum of the PP-OCRv5 English recognizer. Lowering only
+/// its IR version yields `PPOCR_V5_EN_REC_MODEL`'s audited checksum.
+const PPOCR_V5_EN_REC_UPSTREAM_SHA256: &str =
+    "C3461ADD59BB4323ECBA96A492AB75E06DDA42467C9E3D0C18DB5D1D21924BE8";
+
+/// Provisions the PP-OCRv5 English recognizer used by the PGS line route.
+pub(in crate::subtitle_ocr) fn ensure_pgs_english_rec_model(model_dir: &Path) -> Result<PathBuf> {
+    ensure_ir9_model(
+        model_dir,
+        &PPOCR_V5_EN_REC_MODEL,
+        PPOCR_V5_EN_REC_UPSTREAM_SHA256,
+    )
+}
+
 /// PP-OCRv5 Latin recognizer, the only Latin model audited for direct-line OCR.
 /// Upstream ships IR v10, which ORT 1.16 (Maxwell/CUDA-12/cuDNN-8) rejects, so
 /// provisioning verifies `PPOCR_V5_LATIN_REC_UPSTREAM_SHA256`, lowers only the
