@@ -92,7 +92,7 @@ jobs:
             target/vcpkg/scripts
             target/vcpkg/triplets
             target/vcpkg/vcpkg
-          key: vcpkg-root-linux-v2-${{ hashFiles('Cargo.toml') }}
+          key: vcpkg-root-linux-v2-${{ hashFiles('Cargo.toml', 'vcpkg-overlays/**') }}
           restore-keys: |
             vcpkg-root-linux-v2-
 
@@ -147,7 +147,13 @@ jobs:
           VCPKG_MAX_CONCURRENCY: 2
           CMAKE_BUILD_PARALLEL_LEVEL: 2
           RUSTC_WRAPPER: ${{ env.RUSTC_WRAPPER }}
-        run: cargo vcpkg --verbose build
+        run: |
+          # A restore-keys hit brings packages built under an older key, and vcpkg keeps
+          # an installed package even when its ABI changed. Rebuild from cached sources.
+          # The cache also omits tracked files such as LICENSE.txt, so restore the checkout.
+          rm -rf target/vcpkg/installed target/vcpkg/packages
+          if [ -d target/vcpkg/.git ]; then git -C target/vcpkg reset --hard -q; fi
+          cargo vcpkg --verbose build
 
       - name: Force regenerate rusty_ffmpeg bindings
         run: cargo clean -p rusty_ffmpeg
@@ -280,7 +286,7 @@ jobs:
             target/vcpkg/triplets
             target/vcpkg/vcpkg
             target/vcpkg/vcpkg.exe
-          key: vcpkg-root-windows-v3-${{ hashFiles('Cargo.toml') }}
+          key: vcpkg-root-windows-v3-${{ hashFiles('Cargo.toml', 'vcpkg-overlays/**') }}
           restore-keys: |
             vcpkg-root-windows-v3-
 
@@ -350,6 +356,11 @@ jobs:
           VCPKG_MAX_CONCURRENCY: 2
           RUSTC_WRAPPER: ${{ env.RUSTC_WRAPPER }}
         run: |
+          # A restore-keys hit brings packages built under an older key, and vcpkg keeps
+          # an installed package even when its ABI changed. Rebuild from cached sources.
+          # The cache also omits tracked files such as LICENSE.txt, so restore the checkout.
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue target/vcpkg/installed, target/vcpkg/packages
+          if (Test-Path target/vcpkg/.git) { git -C target/vcpkg reset --hard -q }
           $maxAttempts = 3
           if (-not (Test-Path "target/vcpkg")) {
             New-Item -ItemType Directory -Path "target/vcpkg" | Out-Null
@@ -387,7 +398,7 @@ jobs:
             target/vcpkg/triplets
             target/vcpkg/vcpkg
             target/vcpkg/vcpkg.exe
-          key: vcpkg-root-windows-v3-${{ hashFiles('Cargo.toml') }}
+          key: vcpkg-root-windows-v3-${{ hashFiles('Cargo.toml', 'vcpkg-overlays/**') }}
 
       - name: Force regenerate rusty_ffmpeg bindings
         run: cargo clean -p rusty_ffmpeg
@@ -501,7 +512,7 @@ jobs:
             target/vcpkg/scripts
             target/vcpkg/triplets
             target/vcpkg/vcpkg
-          key: vcpkg-root-linux-v2-${{ hashFiles('Cargo.toml') }}
+          key: vcpkg-root-linux-v2-${{ hashFiles('Cargo.toml', 'vcpkg-overlays/**') }}
           restore-keys: |
             vcpkg-root-linux-v2-
 
@@ -556,7 +567,13 @@ jobs:
           VCPKG_MAX_CONCURRENCY: 2
           CMAKE_BUILD_PARALLEL_LEVEL: 2
           RUSTC_WRAPPER: ${{ env.RUSTC_WRAPPER }}
-        run: cargo vcpkg --verbose build
+        run: |
+          # A restore-keys hit brings packages built under an older key, and vcpkg keeps
+          # an installed package even when its ABI changed. Rebuild from cached sources.
+          # The cache also omits tracked files such as LICENSE.txt, so restore the checkout.
+          rm -rf target/vcpkg/installed target/vcpkg/packages
+          if [ -d target/vcpkg/.git ]; then git -C target/vcpkg reset --hard -q; fi
+          cargo vcpkg --verbose build
 
       - name: Force regenerate rusty_ffmpeg bindings
         run: cargo clean -p rusty_ffmpeg
