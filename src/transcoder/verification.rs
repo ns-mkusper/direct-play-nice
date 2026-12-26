@@ -139,7 +139,7 @@ pub(crate) fn validate_output_file(
 
     if options.visual_validate || options.visual_quality_report {
         options.validate_visual_settings()?;
-        validate_visual_output(&mut output_ctx, output_file, options)?;
+        validate_visual_output(input_file, &mut output_ctx, output_file, options)?;
     }
 
     info!(
@@ -367,6 +367,8 @@ struct VisualInspectionReport {
     near_solid_nonblack_frames: usize,
     luma_mean_sum: f64,
     luma_stddev_sum: f64,
+    /// Whether each inspected frame looked green, in decode order.
+    green_samples: Vec<bool>,
 }
 
 impl VisualInspectionReport {
@@ -378,7 +380,9 @@ impl VisualInspectionReport {
         self.inspected_frames += 1;
         self.luma_mean_sum += stats.luma_mean;
         self.luma_stddev_sum += stats.luma_stddev;
-        if stats.suspicious_green_screen() {
+        let green = stats.suspicious_green_screen();
+        self.green_samples.push(green);
+        if green {
             self.suspicious_green_frames += 1;
         }
         if stats.near_solid_nonblack() {
@@ -404,36 +408,48 @@ impl VisualInspectionReport {
         self.inspected_frames >= VISUAL_MIN_INSPECTED_FRAMES
             && self.suspicious_green_frames >= self.green_failure_threshold(failure_ratio)
     }
+
+    /// Green-looking output frames whose source frame at the same sample
+    /// position did not look green. Footage that is green on purpose (a green
+    /// title card, a green-lit scene) looks the same in both, so only these
+    /// count as corruption.
+    fn green_frames_not_in_source(&self, source: &VisualInspectionReport) -> usize {
+        self.green_samples
+            .iter()
+            .enumerate()
+            .filter(|&(index, &green)| {
+                green && !source.green_samples.get(index).copied().unwrap_or(false)
+            })
+            .count()
+    }
 }
 
-fn validate_visual_output(
-    output_ctx: &mut AVFormatContextInput,
-    output_file: &CStr,
+/// Decodes up to `visual_scan_frames` frames of the first video stream and
+/// records pixel statistics for every `visual_sample_interval`-th frame.
+/// Returns the report, the decoder name and how many video packets were read.
+fn scan_visual_frames(
+    ctx: &mut AVFormatContextInput,
     options: OutputValidationOptions,
-) -> Result<()> {
+) -> Result<(VisualInspectionReport, String, usize)> {
     let (video_stream_index, video_time_base, mut decode_ctx, decoder_name) = {
-        let video_stream = output_ctx
+        let video_stream = ctx
             .streams()
             .iter()
             .find(|stream| stream.codecpar().codec_type == ffi::AVMEDIA_TYPE_VIDEO)
-            .ok_or_else(|| anyhow!("Output visual validation failed: no video stream"))?;
+            .ok_or_else(|| anyhow!("no video stream"))?;
         let codec_id = video_stream.codecpar().codec_id;
-        let decoder = AVCodec::find_decoder(codec_id).ok_or_else(|| {
-            anyhow!(
-                "Output visual validation failed: decoder unavailable for {}",
-                describe_codec(codec_id)
-            )
-        })?;
+        let decoder = AVCodec::find_decoder(codec_id)
+            .ok_or_else(|| anyhow!("decoder unavailable for {}", describe_codec(codec_id)))?;
         let decoder_name = decoder.name().to_string_lossy().into_owned();
         let mut decode_ctx = AVCodecContext::new(&decoder);
         decode_ctx
             .apply_codecpar(&video_stream.codecpar())
-            .context("Output visual validation failed: applying video codec parameters")?;
+            .context("applying video codec parameters")?;
         decode_ctx.set_time_base(video_stream.time_base);
         enable_strict_decode_failure(&mut decode_ctx);
-        decode_ctx.open(None).with_context(|| {
-            format!("Output visual validation failed: opening decoder '{decoder_name}'")
-        })?;
+        decode_ctx
+            .open(None)
+            .with_context(|| format!("opening decoder '{decoder_name}'"))?;
         (
             video_stream.index,
             video_stream.time_base,
@@ -446,7 +462,7 @@ fn validate_visual_output(
     let mut video_packets_seen = 0usize;
 
     while report.decoded_frames < options.visual_scan_frames {
-        let Some(mut packet) = output_ctx.read_packet()? else {
+        let Some(mut packet) = ctx.read_packet()? else {
             break;
         };
         if packet.stream_index != video_stream_index {
@@ -457,31 +473,71 @@ fn validate_visual_output(
         match decode_ctx.send_packet(Some(&packet)) {
             Ok(_) | Err(RsmpegError::DecoderFlushedError) => {}
             Err(err) if is_eagain_error(&err) => {}
-            Err(err) => {
-                bail!("Output visual validation failed: decoder send_packet failed: {err}");
-            }
+            Err(err) => bail!("decoder send_packet failed: {err}"),
         }
-        drain_visual_frames(&mut decode_ctx, &mut report, options.visual_sample_interval)?;
+        drain_visual_frames(&mut decode_ctx, &mut report, options)?;
     }
 
     match decode_ctx.send_packet(None) {
         Ok(_) | Err(RsmpegError::DecoderFlushedError) => {}
         Err(err) if is_eagain_error(&err) => {}
-        Err(err) => bail!("Output visual validation failed: decoder flush failed: {err}"),
+        Err(err) => bail!("decoder flush failed: {err}"),
     }
-    drain_visual_frames(&mut decode_ctx, &mut report, options.visual_sample_interval)?;
+    drain_visual_frames(&mut decode_ctx, &mut report, options)?;
+
+    Ok((report, decoder_name, video_packets_seen))
+}
+
+/// Samples the source's opening frames the same way as the output's, for
+/// telling corruption apart from footage that is green in the source too.
+fn scan_source_visual_frames(
+    input_file: &CStr,
+    options: OutputValidationOptions,
+) -> Result<VisualInspectionReport> {
+    let mut input_ctx = AVFormatContextInput::open(input_file)
+        .with_context(|| format!("reopening input '{}'", input_file.to_string_lossy()))?;
+    Ok(scan_visual_frames(&mut input_ctx, options)?.0)
+}
+
+fn validate_visual_output(
+    input_file: &CStr,
+    output_ctx: &mut AVFormatContextInput,
+    output_file: &CStr,
+    options: OutputValidationOptions,
+) -> Result<()> {
+    let (report, decoder_name, video_packets_seen) = scan_visual_frames(output_ctx, options)
+        .map_err(|err| anyhow!("Output visual validation failed: {err:#}"))?;
 
     if report.decoded_frames == 0 && video_packets_seen > 0 {
         bail!("Output visual validation failed: no video frames decoded from output");
     }
 
     if options.visual_validate && report.green_failure(options.visual_failure_ratio) {
-        bail!(
-            "Output visual validation failed: {} of {} sampled frames look like green-screen corruption in '{}' (threshold ratio {:.2})",
+        let threshold = report.green_failure_threshold(options.visual_failure_ratio);
+        let corrupt_frames = match scan_source_visual_frames(input_file, options) {
+            Ok(source) => report.green_frames_not_in_source(&source),
+            Err(err) => {
+                warn!(
+                    "Could not sample source frames of '{}' to compare green output frames against: {err:#}",
+                    input_file.to_string_lossy()
+                );
+                report.suspicious_green_frames
+            }
+        };
+        if corrupt_frames >= threshold {
+            bail!(
+                "Output visual validation failed: {} of {} sampled frames look like green-screen corruption in '{}' (threshold ratio {:.2})",
+                corrupt_frames,
+                report.inspected_frames,
+                output_file.to_string_lossy(),
+                options.visual_failure_ratio
+            );
+        }
+        info!(
+            "Output visual validation: {} of {} sampled frames of '{}' look green, but the source frames do too; not treating them as corruption.",
             report.suspicious_green_frames,
             report.inspected_frames,
-            output_file.to_string_lossy(),
-            options.visual_failure_ratio
+            output_file.to_string_lossy()
         );
     }
 
@@ -531,14 +587,16 @@ fn validate_visual_output(
 fn drain_visual_frames(
     decode_ctx: &mut AVCodecContext,
     report: &mut VisualInspectionReport,
-    sample_interval: usize,
+    options: OutputValidationOptions,
 ) -> Result<()> {
     loop {
         match decode_ctx.receive_frame() {
             Ok(frame) => {
                 let frame_index = report.decoded_frames;
                 report.record_decoded_frame();
-                if frame_index.is_multiple_of(sample_interval) {
+                if frame_index < options.visual_scan_frames
+                    && frame_index.is_multiple_of(options.visual_sample_interval)
+                {
                     if let Some(stats) = frame_visual_stats(&frame) {
                         report.record_stats(stats);
                     }
@@ -546,9 +604,7 @@ fn drain_visual_frames(
             }
             Err(RsmpegError::DecoderDrainError | RsmpegError::DecoderFlushedError) => break,
             Err(err) if is_eagain_error(&err) => break,
-            Err(err) => {
-                bail!("Output visual validation failed: decoder receive_frame failed: {err}")
-            }
+            Err(err) => bail!("decoder receive_frame failed: {err}"),
         }
     }
     Ok(())
@@ -560,53 +616,52 @@ fn format_optional_f64(value: Option<f64>) -> String {
         .unwrap_or_else(|| "n/a".to_string())
 }
 
+/// Mean/stddev of luma and mean chroma for a decoded frame, scaled to 8-bit
+/// values. Works for any planar or semi-planar YUV format up to 16 bits per
+/// sample, using FFmpeg's pixel format descriptor to find each component.
 fn frame_visual_stats(frame: &rsmpeg::avutil::AVFrame) -> Option<FrameVisualStats> {
     let width = frame.width.max(0) as usize;
     let height = frame.height.max(0) as usize;
     if width == 0 || height == 0 {
         return None;
     }
-
-    unsafe {
-        let raw = frame.as_ptr();
-        let data = (*raw).data;
-        let linesize = (*raw).linesize;
-        let luma = sample_plane(data[0], linesize[0], width, height)?;
-        let pix_fmt = frame.format as ffi::AVPixelFormat;
-        let (chroma_u_mean, chroma_v_mean) = match pix_fmt {
-            ffi::AV_PIX_FMT_YUV420P | ffi::AV_PIX_FMT_YUVJ420P => {
-                sample_planar_chroma(data, linesize, width.div_ceil(2), height.div_ceil(2))
-            }
-            ffi::AV_PIX_FMT_YUV422P | ffi::AV_PIX_FMT_YUVJ422P => {
-                sample_planar_chroma(data, linesize, width.div_ceil(2), height)
-            }
-            ffi::AV_PIX_FMT_YUV444P | ffi::AV_PIX_FMT_YUVJ444P => {
-                sample_planar_chroma(data, linesize, width, height)
-            }
-            ffi::AV_PIX_FMT_NV12 => sample_interleaved_chroma(
-                data[1],
-                linesize[1],
-                width.div_ceil(2),
-                height.div_ceil(2),
-                true,
-            ),
-            ffi::AV_PIX_FMT_NV21 => sample_interleaved_chroma(
-                data[1],
-                linesize[1],
-                width.div_ceil(2),
-                height.div_ceil(2),
-                false,
-            ),
-            _ => (None, None),
-        };
-
-        Some(FrameVisualStats {
-            luma_mean: luma.mean,
-            luma_stddev: luma.stddev,
-            chroma_u_mean,
-            chroma_v_mean,
-        })
+    let desc = unsafe { ffi::av_pix_fmt_desc_get(frame.format as ffi::AVPixelFormat) };
+    if desc.is_null() {
+        return None;
     }
+    let desc = unsafe { &*desc };
+    let unsupported = (ffi::AV_PIX_FMT_FLAG_HWACCEL
+        | ffi::AV_PIX_FMT_FLAG_RGB
+        | ffi::AV_PIX_FMT_FLAG_PAL
+        | ffi::AV_PIX_FMT_FLAG_BITSTREAM
+        | ffi::AV_PIX_FMT_FLAG_BE) as u64;
+    if desc.flags & unsupported != 0 || desc.nb_components == 0 {
+        return None;
+    }
+
+    let raw = frame.as_ptr();
+    let luma = unsafe { sample_component(raw, &desc.comp[0], width, height) }?;
+    let (chroma_u_mean, chroma_v_mean) = if desc.nb_components >= 3 {
+        let chroma_width = width.div_ceil(1 << desc.log2_chroma_w);
+        let chroma_height = height.div_ceil(1 << desc.log2_chroma_h);
+        unsafe {
+            (
+                sample_component(raw, &desc.comp[1], chroma_width, chroma_height)
+                    .map(|stats| stats.mean),
+                sample_component(raw, &desc.comp[2], chroma_width, chroma_height)
+                    .map(|stats| stats.mean),
+            )
+        }
+    } else {
+        (None, None)
+    };
+
+    Some(FrameVisualStats {
+        luma_mean: luma.mean,
+        luma_stddev: luma.stddev,
+        chroma_u_mean,
+        chroma_v_mean,
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -615,70 +670,41 @@ struct PlaneStats {
     stddev: f64,
 }
 
-unsafe fn sample_planar_chroma(
-    data: [*mut u8; 8],
-    linesize: [i32; 8],
-    width: usize,
-    height: usize,
-) -> (Option<f64>, Option<f64>) {
-    let u = sample_plane(data[1], linesize[1], width, height).map(|stats| stats.mean);
-    let v = sample_plane(data[2], linesize[2], width, height).map(|stats| stats.mean);
-    (u, v)
-}
-
-unsafe fn sample_interleaved_chroma(
-    ptr: *const u8,
-    linesize: i32,
-    width: usize,
-    height: usize,
-    uv_order: bool,
-) -> (Option<f64>, Option<f64>) {
-    if ptr.is_null() || linesize <= 0 || width == 0 || height == 0 {
-        return (None, None);
-    }
-    let step = sample_step(width, height);
-    let mut u_sum = 0f64;
-    let mut v_sum = 0f64;
-    let mut count = 0usize;
-    for y in (0..height).step_by(step) {
-        let row = ptr.add(y * linesize as usize);
-        for x in (0..width).step_by(step) {
-            let pair = row.add(x * 2);
-            let first = *pair as f64;
-            let second = *pair.add(1) as f64;
-            if uv_order {
-                u_sum += first;
-                v_sum += second;
-            } else {
-                v_sum += first;
-                u_sum += second;
-            }
-            count += 1;
-        }
-    }
-    if count == 0 {
-        return (None, None);
-    }
-    (Some(u_sum / count as f64), Some(v_sum / count as f64))
-}
-
-unsafe fn sample_plane(
-    ptr: *const u8,
-    linesize: i32,
+/// Samples one colour component on a grid, scaling values to 8 bits.
+/// `width`/`height` are the component's own dimensions (chroma subsampled).
+unsafe fn sample_component(
+    frame: *const ffi::AVFrame,
+    comp: &ffi::AVComponentDescriptor,
     width: usize,
     height: usize,
 ) -> Option<PlaneStats> {
-    if ptr.is_null() || linesize <= 0 || width == 0 || height == 0 {
+    let plane = usize::try_from(comp.plane).ok()?;
+    let ptr = (*frame).data[plane] as *const u8;
+    let linesize = (*frame).linesize[plane];
+    let depth = comp.depth;
+    if ptr.is_null() || linesize <= 0 || width == 0 || height == 0 || !(1..=16).contains(&depth) {
         return None;
     }
-    let step = sample_step(width, height);
+    let step = usize::try_from(comp.step).ok()?;
+    let offset = usize::try_from(comp.offset).ok()?;
+    let wide = depth + comp.shift > 8;
+    let mask = (1u32 << depth) - 1;
+    let to_8_bit = 2f64.powi(depth - 8);
+
+    let grid = sample_step(width, height);
     let mut sum = 0f64;
     let mut sum_sq = 0f64;
     let mut count = 0usize;
-    for y in (0..height).step_by(step) {
+    for y in (0..height).step_by(grid) {
         let row = ptr.add(y * linesize as usize);
-        for x in (0..width).step_by(step) {
-            let value = *row.add(x) as f64;
+        for x in (0..width).step_by(grid) {
+            let at = row.add(x * step + offset);
+            let raw = if wide {
+                u32::from(u16::from_le_bytes([*at, *at.add(1)]))
+            } else {
+                u32::from(*at)
+            };
+            let value = f64::from((raw >> comp.shift) & mask) / to_8_bit;
             sum += value;
             sum_sq += value * value;
             count += 1;
@@ -923,5 +949,110 @@ mod tests {
         assert!(!aspect_changed(1281.0 / 721.0, 1280.0 / 720.0)); // even-size rounding
         assert!(aspect_changed(dvd, 720.0 / 480.0)); // SAR dropped: 4:3 shown at 3:2
         assert!(aspect_changed(16.0 / 9.0, 4.0 / 3.0));
+    }
+
+    fn green_report(samples: &[bool]) -> VisualInspectionReport {
+        let green = FrameVisualStats {
+            luma_mean: 145.0,
+            luma_stddev: 4.0,
+            chroma_u_mean: Some(54.0),
+            chroma_v_mean: Some(34.0),
+        };
+        let normal = FrameVisualStats {
+            luma_mean: 110.0,
+            luma_stddev: 40.0,
+            chroma_u_mean: Some(128.0),
+            chroma_v_mean: Some(128.0),
+        };
+        let mut report = VisualInspectionReport::default();
+        for &is_green in samples {
+            report.record_stats(if is_green { green } else { normal });
+        }
+        report
+    }
+
+    #[test]
+    fn green_frames_that_are_green_in_the_source_are_not_corruption() {
+        let output = green_report(&[true, true, true, true, true, false, false, false]);
+        let source = green_report(&[true, true, true, true, true, false, false, false]);
+
+        assert!(output.green_failure(DEFAULT_VISUAL_FAILURE_RATIO));
+        assert_eq!(output.green_frames_not_in_source(&source), 0);
+    }
+
+    #[test]
+    fn green_frames_missing_from_the_source_still_count() {
+        let output = green_report(&[true, true, true, true, true, false, false, false]);
+        let source = green_report(&[true, false, false, false, false, false, false, false]);
+        let short_source = green_report(&[false, false]);
+
+        assert_eq!(output.green_frames_not_in_source(&source), 4);
+        assert_eq!(output.green_frames_not_in_source(&short_source), 5);
+    }
+
+    /// A frame filled with one colour, given as 8-bit Y/U/V values.
+    fn solid_frame(pix_fmt: ffi::AVPixelFormat, y: u8, u: u8, v: u8) -> rsmpeg::avutil::AVFrame {
+        let mut frame = rsmpeg::avutil::AVFrame::new();
+        frame.set_width(64);
+        frame.set_height(48);
+        frame.set_format(pix_fmt);
+        frame.alloc_buffer().expect("allocate frame");
+        let desc = unsafe { &*ffi::av_pix_fmt_desc_get(pix_fmt) };
+        let raw = frame.as_mut_ptr();
+        for (index, value) in [y, u, v].into_iter().enumerate() {
+            let comp = desc.comp[index];
+            let (width, height) = if index == 0 {
+                (64usize, 48usize)
+            } else {
+                (64usize >> desc.log2_chroma_w, 48usize >> desc.log2_chroma_h)
+            };
+            let scaled = u32::from(value) << (comp.depth - 8) << comp.shift;
+            unsafe {
+                let base = (*raw).data[comp.plane as usize];
+                let linesize = (*raw).linesize[comp.plane as usize] as usize;
+                for row in 0..height {
+                    for col in 0..width {
+                        let at = base
+                            .add(row * linesize + col * comp.step as usize + comp.offset as usize);
+                        if comp.depth + comp.shift > 8 {
+                            let bytes = (scaled as u16).to_le_bytes();
+                            *at = bytes[0];
+                            *at.add(1) = bytes[1];
+                        } else {
+                            *at = scaled as u8;
+                        }
+                    }
+                }
+            }
+        }
+        frame
+    }
+
+    #[test]
+    fn visual_stats_read_8_bit_10_bit_and_semi_planar_frames_alike() {
+        for pix_fmt in [
+            ffi::AV_PIX_FMT_YUV420P,
+            ffi::AV_PIX_FMT_NV12,
+            ffi::AV_PIX_FMT_NV21,
+            ffi::AV_PIX_FMT_YUV420P10LE,
+            ffi::AV_PIX_FMT_P010LE,
+        ] {
+            let stats = frame_visual_stats(&solid_frame(pix_fmt, 145, 54, 34))
+                .unwrap_or_else(|| panic!("stats for pixel format {pix_fmt}"));
+
+            assert!(
+                (stats.luma_mean - 145.0).abs() < 0.01,
+                "{pix_fmt}: {stats:?}"
+            );
+            assert!(
+                (stats.chroma_u_mean.unwrap() - 54.0).abs() < 0.01,
+                "{pix_fmt}: {stats:?}"
+            );
+            assert!(
+                (stats.chroma_v_mean.unwrap() - 34.0).abs() < 0.01,
+                "{pix_fmt}: {stats:?}"
+            );
+            assert!(stats.suspicious_green_screen(), "{pix_fmt}: {stats:?}");
+        }
     }
 }
