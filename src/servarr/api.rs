@@ -4199,7 +4199,9 @@ fn custom_formats_indicate_audio(release: &Value, required_audio: &[String]) -> 
     {
         return true;
     }
-    if required_audio.iter().any(|l| l == "eng")
+    // A dub or English format only speaks for English, so it settles the
+    // requirement only when English is the only required audio language.
+    if english_only(required_audio)
         && formats
             .iter()
             .any(|f| f.contains("dub") || f.contains("eng"))
@@ -4207,6 +4209,13 @@ fn custom_formats_indicate_audio(release: &Value, required_audio: &[String]) -> 
         return true;
     }
     false
+}
+
+/// Whether every required audio language is English. Hints that promise only
+/// an English dub can't satisfy a requirement that also names the original
+/// language: an English-only release would replace a file that has it.
+fn english_only(required_audio: &[String]) -> bool {
+    !required_audio.is_empty() && required_audio.iter().all(|l| l == "eng")
 }
 
 fn custom_formats_indicate_subtitles(release: &Value) -> bool {
@@ -4229,13 +4238,12 @@ fn title_indicates_audio(release: &Value, required_audio: &[String], loose: bool
     {
         return true;
     }
-    if required_audio.iter().any(|l| l == "eng")
-        && (title.contains("english dub") || title.contains("eng dub"))
+    if english_only(required_audio) && (title.contains("english dub") || title.contains("eng dub"))
     {
         return true;
     }
     if loose {
-        return required_audio.iter().any(|lang| match lang.as_str() {
+        return required_audio.iter().all(|lang| match lang.as_str() {
             "eng" => title.contains("eng") || title.contains("dub"),
             "jpn" => title.contains("jpn") || title.contains("jap") || title.contains("japanese"),
             "spa" => title.contains("spa") || title.contains("spanish"),
@@ -7177,6 +7185,49 @@ mod tests {
             false,
         )
         .is_some());
+    }
+
+    #[test]
+    fn english_dub_hint_satisfies_only_an_english_only_requirement() {
+        let select = |audio: &[&str], release: Value, policy: ServarrLanguageCandidatePolicy| {
+            let req = LanguageRequirements {
+                enabled: true,
+                audio: audio.iter().map(|l| l.to_string()).collect(),
+                subtitles: Vec::new(),
+            };
+            select_verified_release_for_target(
+                &[release],
+                Target::SonarrEpisode { episode_id: 1 },
+                &req,
+                policy,
+                false,
+            )
+            .is_some()
+        };
+        let title_dub = json!({"title": "[GRP] Show - S04E02 [English Dub] [CR WEB-DL 1080p]", "rejected": false});
+        let format_dub = json!({"title": "Show S04E02 1080p WEB-DL", "rejected": false, "customFormats": [{"name": "anime-dub"}]});
+        let dual = json!({"title": "Show S04E02 1080p CR WEB-DL DUAL AAC2.0", "rejected": false});
+        let title_or_format = ServarrLanguageCandidatePolicy::CustomFormatOrTitle;
+
+        assert!(!select(&["eng", "jpn"], title_dub.clone(), title_or_format));
+        assert!(!select(
+            &["eng", "jpn"],
+            format_dub.clone(),
+            title_or_format
+        ));
+        assert!(!select(
+            &["eng", "jpn"],
+            title_dub.clone(),
+            ServarrLanguageCandidatePolicy::TitleGuess
+        ));
+        assert!(select(&["eng", "jpn"], dual.clone(), title_or_format));
+        assert!(select(&["eng"], title_dub, title_or_format));
+        assert!(select(
+            &["eng"],
+            format_dub,
+            ServarrLanguageCandidatePolicy::CustomFormat
+        ));
+        assert!(select(&["eng"], dual, title_or_format));
     }
 
     #[test]
