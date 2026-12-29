@@ -43,6 +43,8 @@ All notable changes to this project will be documented in this file.
 
 - Fail the post-merge benchmarks, and so the release gate, when OCR, NVENC
   transcoding or CUDA resizing falls back to the CPU. (#260)
+- Build the benchmark binary against FFmpeg bindings generated for Linux
+  instead of the bundled macOS bindings. (#263)
 
 ## [1.1.0-beta.13] - 2026-11-25
 
