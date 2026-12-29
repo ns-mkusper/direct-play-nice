@@ -6,7 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ## [1.1.0-beta.14] - 2026-12-29
 
-### Video Conversion
+### CUDA Decoding and Output Validation
 
 - Backport the upstream FFmpeg CUVID fix so HEVC and AV1 decoding with CUDA no
   longer attaches a later picture to an earlier timestamp. (#245)
@@ -24,7 +24,7 @@ All notable changes to this project will be documented in this file.
 - With `--subtitle-failure-policy fail`, abort instead of dropping a selected
   subtitle that can't be decoded or converted. (#241)
 
-### Servarr Language Audits
+### Language Audit Replacements
 
 - Rotate searches through the whole library, never-searched items first. (#234)
 - Treat a bare `DUAL` release tag as dual-audio evidence. (#236)
