@@ -4,6 +4,48 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.1.0-beta.14] - 2026-12-29
+
+### CUDA Decoding and Output Validation
+
+- Backport the upstream FFmpeg CUVID fix so HEVC and AV1 decoding with CUDA no
+  longer attaches a later picture to an earlier timestamp. (#245)
+- Build FFmpeg with `scale_cuda` on Linux, so GPU downscales resize on the GPU
+  instead of the CPU. (#240)
+- Accept conversions of sources that open on green footage: output frames that
+  look green fail validation only when the source frame isn't green. (#248)
+- Leave primaries and transfer untagged on 8-bit output from BT.2020 sources,
+  which validation previously rejected as 8-bit video signalling HDR. (#251)
+
+### Subtitles
+
+- Read English and Latin-script PGS subtitles line by line, keeping on-screen
+  signs out of dialogue cues. (#254)
+- With `--subtitle-failure-policy fail`, abort instead of dropping a selected
+  subtitle that can't be decoded or converted. (#241)
+
+### Language Audit Replacements
+
+- Rotate searches through the whole library, never-searched items first. (#234)
+- Treat a bare `DUAL` release tag as dual-audio evidence. (#236)
+- When several audio languages are required, count only dual- or multi-audio
+  evidence; an English-dub release no longer satisfies them. (#256)
+- After a replacement is verified, remove downloads Arr queued for the same item
+  in its automatic re-search, so they can't replace the verified file. (#258)
+
+### Servarr Replacements
+
+- Add opt-in safe replacements on Linux: a verified rollback copy and metadata
+  manifest outside the library, with track, chapter and decoded-audio checks
+  before the original is replaced. (#242)
+
+### Benchmarks
+
+- Fail the post-merge benchmarks, and so the release gate, when OCR, NVENC
+  transcoding or CUDA resizing falls back to the CPU. (#260)
+- Build the benchmark binary against FFmpeg bindings generated for Linux
+  instead of the bundled macOS bindings. (#263)
+
 ## [1.1.0-beta.13] - 2026-11-25
 
 ### Video Conversion
