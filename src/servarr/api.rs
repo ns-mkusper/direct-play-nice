@@ -1397,6 +1397,9 @@ impl ApiClient {
                 target.noun(),
                 target.id()
             );
+            if !dry_run {
+                self.remove_superseded_downloads(target, grab, summary);
+            }
             forget();
             return;
         }
@@ -1451,6 +1454,72 @@ impl ApiClient {
             );
         }
         forget();
+    }
+
+    /// Marking the old grab failed makes Arr search the item again (its
+    /// history API can't skip that), so Arr may queue a second download
+    /// alongside the replacement and import it later over the verified file.
+    /// Once the replacement is verified, downloads for only this item that
+    /// were queued since the grab are removed without blocklisting.
+    fn remove_superseded_downloads(
+        &self,
+        target: Target,
+        grab: &PendingGrab,
+        summary: &mut AuditSummary,
+    ) {
+        let label = self.kind.label();
+        let endpoint = match target {
+            Target::SonarrEpisode { episode_id } => format!(
+                "{}/api/v3/queue/details?episodeIds={}",
+                self.base_url, episode_id
+            ),
+            Target::RadarrMovie { movie_id } => format!(
+                "{}/api/v3/queue/details?movieId={}",
+                self.base_url, movie_id
+            ),
+        };
+        let records = match self.get(&endpoint) {
+            Ok(value) => value.as_array().cloned().unwrap_or_default(),
+            Err(err) => {
+                summary.errors += 1;
+                warn!(
+                    "{} language audit could not check the queue of {} {} for downloads that would replace '{}': {:#}",
+                    label,
+                    target.noun(),
+                    target.id(),
+                    grab.release_title,
+                    err
+                );
+                return;
+            }
+        };
+        for (queue_id, title) in superseded_queue_items(&records, target, grab) {
+            let endpoint = format!(
+                "{}/api/v3/queue/{}?removeFromClient=true&blocklist=false&skipRedownload=true",
+                self.base_url, queue_id
+            );
+            match self.delete(&endpoint) {
+                Ok(_) => info!(
+                    "{} language audit removed queued download '{}' for {} {}: it would replace verified replacement '{}'.",
+                    label,
+                    title,
+                    target.noun(),
+                    target.id(),
+                    grab.release_title
+                ),
+                Err(err) => {
+                    summary.errors += 1;
+                    warn!(
+                        "{} language audit could not remove queued download '{}' for {} {}: {:#}",
+                        label,
+                        title,
+                        target.noun(),
+                        target.id(),
+                        err
+                    );
+                }
+            }
+        }
     }
 
     /// The grabbed history record of `grab` when Arr has imported that
@@ -3143,6 +3212,44 @@ fn sonarr_queue_item_episode_ids(queue_item: &Value) -> BTreeSet<i64> {
         }
     }
     ids
+}
+
+/// Queue items that cover only `target`, were added at or after `grab`, and
+/// aren't the grab's own download, as (queue id, title).
+fn superseded_queue_items(
+    records: &[Value],
+    target: Target,
+    grab: &PendingGrab,
+) -> Vec<(i64, String)> {
+    records
+        .iter()
+        .filter(|item| match target {
+            Target::SonarrEpisode { episode_id } => {
+                sonarr_queue_item_episode_ids(item) == BTreeSet::from([episode_id])
+            }
+            Target::RadarrMovie { movie_id } => radarr_queue_item_movie_id(item) == Some(movie_id),
+        })
+        .filter(|item| {
+            item.get("added")
+                .and_then(Value::as_str)
+                .and_then(iso_unix_secs)
+                .is_some_and(|added| added >= grab.grabbed_at_unix)
+        })
+        .filter(|item| {
+            match (
+                item.get("downloadId").and_then(Value::as_str),
+                grab.download_id.as_deref(),
+            ) {
+                (Some(queued), Some(grabbed)) => !queued.eq_ignore_ascii_case(grabbed),
+                _ => true,
+            }
+        })
+        .filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_i64)?;
+            let title = item.get("title").and_then(Value::as_str).unwrap_or("");
+            Some((id, title.to_string()))
+        })
+        .collect()
 }
 
 fn sonarr_active_queue_episode_ids(records: &[Value]) -> BTreeSet<i64> {
@@ -7785,6 +7892,55 @@ mod tests {
             grabbed_at_unix: current_unix_secs() - age_secs,
             requirements: english_audio(),
         }
+    }
+
+    #[test]
+    fn superseded_queue_items_only_takes_later_downloads_of_this_episode_alone() {
+        let mut grab = pending_grab("[Group] Show - 01 [Dual Audio]", 3_600);
+        grab.download_id = Some("GRABBED".to_string());
+        grab.grabbed_at_unix = iso_unix_secs("2026-12-27T08:00:00Z").unwrap();
+        let mut records = Vec::new();
+        let mut expected = Vec::new();
+        let episode_sets: [&[i64]; 3] = [&[77], &[77, 78], &[78]];
+        let added = [
+            Some("2026-12-27T07:59:00Z"),
+            Some("2026-12-27T08:01:00Z"),
+            None,
+        ];
+        let download_ids = [Some("grabbed"), Some("OTHER"), None];
+        let mut id = 0;
+        for episodes in episode_sets {
+            for added in added {
+                for download_id in download_ids {
+                    id += 1;
+                    let mut item = json!({
+                        "id": id,
+                        "title": format!("item {id}"),
+                        "episodeIds": episodes,
+                    });
+                    if let Some(added) = added {
+                        item["added"] = json!(added);
+                    }
+                    if let Some(download_id) = download_id {
+                        item["downloadId"] = json!(download_id);
+                    }
+                    if episodes == [77]
+                        && added.and_then(iso_unix_secs) >= Some(grab.grabbed_at_unix)
+                        && download_id != Some("grabbed")
+                    {
+                        expected.push(id);
+                    }
+                    records.push(item);
+                }
+            }
+        }
+        let target = Target::SonarrEpisode { episode_id: 77 };
+        let selected: Vec<i64> = superseded_queue_items(&records, target, &grab)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(selected, expected);
+        assert_eq!(selected.len(), 2);
     }
 
     fn imported_grab_history(title: &str) -> Value {
