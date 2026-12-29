@@ -39,11 +39,41 @@ pub(in crate::subtitle_ocr) struct OcrTaskOutput {
     pub(in crate::subtitle_ocr) cues: Vec<SubtitleCue>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(in crate::subtitle_ocr) struct SubtitleCue {
     pub(in crate::subtitle_ocr) start_ms: i64,
     pub(in crate::subtitle_ocr) end_ms: i64,
     pub(in crate::subtitle_ocr) text: String,
+    /// Dialogue or on-screen sign. Sign cues keep their own timing and may
+    /// overlap dialogue cues.
+    pub(in crate::subtitle_ocr) kind: CueKind,
+    /// Positioned objects behind this cue (PGS line route only); consumed by
+    /// the sign layout pass.
+    pub(in crate::subtitle_ocr) objects: Vec<CueObject>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::subtitle_ocr) enum CueKind {
+    #[default]
+    Dialogue,
+    Sign,
+}
+
+/// One recognized PGS composition object, in canvas coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::subtitle_ocr) struct CueObject {
+    /// Display lines, top to bottom.
+    pub(in crate::subtitle_ocr) lines: Vec<String>,
+    /// Left, top, right, bottom in canvas pixels.
+    pub(in crate::subtitle_ocr) bbox: (i32, i32, i32, i32),
+    /// Typical glyph height of the object's lines in canvas pixels.
+    pub(in crate::subtitle_ocr) line_height: f32,
+    /// Whether any part of the object was rotated before recognition.
+    pub(in crate::subtitle_ocr) rotated: bool,
+    /// PGS canvas size the coordinates refer to.
+    pub(in crate::subtitle_ocr) canvas: (u32, u32),
+    /// Typical fill colour of the object's text (RGB).
+    pub(in crate::subtitle_ocr) fill: Option<(u8, u8, u8)>,
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +126,16 @@ pub(in crate::subtitle_ocr) trait SubtitleConverter {
         _language: &str,
         _context: BitmapLineContext,
     ) -> Result<Option<OcrLine>> {
+        Ok(None)
+    }
+
+    /// Recognizes one PGS composition object with the line pipeline, or
+    /// `None` when this engine or language has no line recognizer.
+    fn recognize_pgs_object(
+        &mut self,
+        _bitmap: &crate::subtitle_ocr::pgs_lines::RgbaBitmap,
+        _language: &str,
+    ) -> Result<Option<Vec<crate::subtitle_ocr::pgs_lines::PgsLine>>> {
         Ok(None)
     }
 }
@@ -180,6 +220,7 @@ pub(in crate::subtitle_ocr) struct PpOcrEngine {
     pub(in crate::subtitle_ocr) korean_ocr: Option<OcrLite>,
     pub(in crate::subtitle_ocr) cjk_ocr: Option<OcrLite>,
     pub(in crate::subtitle_ocr) experimental_lines: super::whole_line::ProfileLineRecognizers,
+    pub(in crate::subtitle_ocr) pgs: super::pgs::PgsObjectOcr,
     pub(in crate::subtitle_ocr) variant: PpOcrVariant,
 }
 

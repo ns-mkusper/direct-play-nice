@@ -2622,6 +2622,7 @@ mod pgs_bitmap_line_tests {
             ocr_format: OcrFormat::Srt,
             video_dimensions: None,
             ocr_engine: OcrEngine::PpOcrV3,
+            canvas: None,
         };
         let mut mock = Mock::default();
         let (lines, visible) = extract_subtitle_lines(
@@ -3146,9 +3147,16 @@ pub(super) fn sanitize_cues(cues: &mut Vec<SubtitleCue>, format: OcrFormat) {
     cues.sort_by_key(|cue| cue.start_ms);
 
     if matches!(format, OcrFormat::Srt) {
-        for i in 0..cues.len().saturating_sub(1) {
-            if cues[i].end_ms > cues[i + 1].start_ms {
-                cues[i].end_ms = cues[i + 1].start_ms;
+        // Dialogue cues never overlap each other. Sign cues may overlap
+        // dialogue and other signs (several signs can be on screen at once);
+        // the mux writer flattens them and the sidecar keeps them separate.
+        let idx: Vec<usize> = (0..cues.len())
+            .filter(|&i| cues[i].kind == CueKind::Dialogue)
+            .collect();
+        for pair in idx.windows(2) {
+            let next_start = cues[pair[1]].start_ms;
+            if cues[pair[0]].end_ms > next_start {
+                cues[pair[0]].end_ms = next_start;
             }
         }
     }

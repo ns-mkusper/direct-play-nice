@@ -34,6 +34,17 @@ use text_processing::{
 
 mod text_processing;
 
+/// SRT file to copy for a sidecar: the variant with separate sign cues when
+/// OCR wrote one, else the muxed subtitle file itself.
+pub(crate) fn sidecar_source_for(subtitle_path: &Path) -> PathBuf {
+    let separate = engine::sidecar_source_path(subtitle_path);
+    if separate.is_file() {
+        separate
+    } else {
+        subtitle_path.to_path_buf()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OcrSubtitleTrack {
     pub language: String,
@@ -46,6 +57,8 @@ mod fixture_eval;
 mod language;
 mod muxing;
 mod ocr_pipeline;
+mod pgs_lines;
+mod sign_layout;
 mod text_render;
 
 use engine::*;

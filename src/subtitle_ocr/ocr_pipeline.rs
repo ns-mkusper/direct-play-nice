@@ -136,6 +136,8 @@ pub(super) struct CueBuildParams<'a> {
     pub(super) ocr_format: OcrFormat,
     pub(super) video_dimensions: Option<(u32, u32)>,
     pub(super) ocr_engine: OcrEngine,
+    /// Bitmap subtitle canvas reported by the decoder (PGS presentation size).
+    pub(super) canvas: Option<(u32, u32)>,
 }
 
 #[derive(Debug)]
@@ -294,13 +296,16 @@ fn ocr_single_stream_once(
         ocr_format: request.ocr_format,
         video_dimensions: request.video_dimensions,
         ocr_engine: request.ocr_engine,
+        canvas: None,
     };
     let mut append_decoded = |subtitle: *const ffi::AVSubtitle,
                               fallback_start_ms: Option<i64>,
                               fallback_dur_ms: i64,
+                              canvas: Option<(u32, u32)>,
                               engine: &mut dyn SubtitleConverter|
      -> Result<()> {
         decoded_subtitle_count += 1;
+        cue_params.canvas = canvas;
         let (rect_count, image_rect_count) = subtitle_rect_counts(subtitle);
         decoded_rect_count += rect_count;
         decoded_image_rect_count += image_rect_count;
@@ -334,10 +339,12 @@ fn ocr_single_stream_once(
             let fallback_dur_ms = timestamp_to_ms(src_dur, stream_time_base)
                 .unwrap_or(0)
                 .max(0);
+            let canvas = decoder_canvas(&decode_context);
             append_decoded(
                 subtitle.as_ptr(),
                 fallback_start_ms,
                 fallback_dur_ms,
+                canvas,
                 engine,
             )?;
         }
@@ -345,10 +352,14 @@ fn ocr_single_stream_once(
 
     // Drain subtitles buffered inside the decoder.
     while let Some(subtitle) = decode_context.decode_subtitle(None)? {
-        append_decoded(subtitle.as_ptr(), None, 0, engine)?;
+        let canvas = decoder_canvas(&decode_context);
+        append_decoded(subtitle.as_ptr(), None, 0, canvas, engine)?;
     }
 
     pgs_timing.finish(&mut cues);
+    if matches!(request.ocr_format, OcrFormat::Srt) {
+        super::sign_layout::apply_sign_layout(&mut cues);
+    }
     sanitize_cues(&mut cues, request.ocr_format);
 
     Ok(OcrDecodeOutcome {
@@ -359,6 +370,11 @@ fn ocr_single_stream_once(
         decoded_rect_count,
         decoded_image_rect_count,
     })
+}
+
+fn decoder_canvas(decode_context: &AVCodecContext) -> Option<(u32, u32)> {
+    let (w, h) = (decode_context.width, decode_context.height);
+    (w > 0 && h > 0).then_some((w as u32, h as u32))
 }
 
 pub(super) fn should_retry_bitmap_ocr_with_external_remux(outcome: &OcrDecodeOutcome) -> bool {
@@ -628,8 +644,11 @@ fn subtitle_to_cues(
         end_ms = start_ms.saturating_add(fallback_duration_ms.max(1_000));
     }
 
-    let (lines, had_imagery) =
-        extract_subtitle_lines(sub, params, start_ms, engine, quality_baseline)?;
+    let pgs_objects = extract_pgs_objects(sub, params, engine)?;
+    let (lines, had_imagery) = match &pgs_objects {
+        Some((objects, had_imagery)) => (pgs_objects_to_lines(objects), *had_imagery),
+        None => extract_subtitle_lines(sub, params, start_ms, engine, quality_baseline)?,
+    };
     if had_imagery && lines.is_empty() {
         warn!(
             "OCR produced empty text for subtitle stream {} at {} ms",
@@ -653,6 +672,8 @@ fn subtitle_to_cues(
                 start_ms,
                 end_ms,
                 text: merged,
+                kind: CueKind::Dialogue,
+                objects: pgs_objects.map(|(objects, _)| objects).unwrap_or_default(),
             });
         }
         OcrFormat::Ass => {
@@ -673,6 +694,7 @@ fn subtitle_to_cues(
                         start_ms,
                         end_ms,
                         text: ass_text,
+                        ..Default::default()
                     });
                 } else {
                     unpositioned.push(line.text);
@@ -685,12 +707,155 @@ fn subtitle_to_cues(
                     start_ms,
                     end_ms,
                     text: ass_text,
+                    ..Default::default()
                 });
             }
         }
     }
 
     Ok(cues)
+}
+
+/// Reads a palettized subtitle rectangle as RGBA. FFmpeg stores the palette as
+/// native-endian ARGB words.
+fn rect_to_rgba(rect: &ffi::AVSubtitleRect) -> Option<pgs_lines::RgbaBitmap> {
+    if rect.type_ != ffi::SUBTITLE_BITMAP || rect.w <= 0 || rect.h <= 0 || rect.data[0].is_null() {
+        return None;
+    }
+    let width = usize::try_from(rect.w).ok()?;
+    let height = usize::try_from(rect.h).ok()?;
+    let stride = usize::try_from(rect.linesize[0]).ok()?;
+    if stride < width || width > 4096 || height > 4096 {
+        return None;
+    }
+    let colors = usize::try_from(rect.nb_colors).ok()?.min(256);
+    if rect.data[1].is_null() || colors == 0 {
+        return None;
+    }
+    // SAFETY: the decoder keeps the index plane (stride * height bytes) and the
+    // palette (nb_colors ARGB words) alive until the subtitle is freed.
+    let indices = unsafe { std::slice::from_raw_parts(rect.data[0], stride * height) };
+    let palette_bytes = unsafe { std::slice::from_raw_parts(rect.data[1], colors * 4) };
+    let (words, _) = palette_bytes.as_chunks::<4>();
+    let palette: Vec<[u8; 4]> = words
+        .iter()
+        .map(|c| {
+            let argb = u32::from_ne_bytes(*c);
+            [
+                (argb >> 16) as u8,
+                (argb >> 8) as u8,
+                argb as u8,
+                (argb >> 24) as u8,
+            ]
+        })
+        .collect();
+    let mut pixels = Vec::with_capacity(width * height);
+    for y in 0..height {
+        for &index in &indices[y * stride..y * stride + width] {
+            pixels.push(palette.get(usize::from(index)).copied().unwrap_or([0; 4]));
+        }
+    }
+    Some(pgs_lines::RgbaBitmap {
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// Recognizes each PGS composition object with the line pipeline. Returns
+/// `None` when the stream is not PGS or the engine has no line recognizer for
+/// this language, so the caller keeps the existing route.
+fn extract_pgs_objects(
+    subtitle: &ffi::AVSubtitle,
+    params: &CueBuildParams<'_>,
+    engine: &mut dyn SubtitleConverter,
+) -> Result<Option<(Vec<CueObject>, bool)>> {
+    if params.stream_codec_id != ffi::AV_CODEC_ID_HDMV_PGS_SUBTITLE
+        || !matches!(params.ocr_engine, OcrEngine::PpOcrV3 | OcrEngine::PpOcrV4)
+    {
+        return Ok(None);
+    }
+    let canvas = params
+        .canvas
+        .or(params.video_dimensions)
+        .unwrap_or((1920, 1080));
+    let mut objects = Vec::new();
+    let mut had_imagery = false;
+    if subtitle.num_rects == 0 || subtitle.rects.is_null() {
+        return Ok(Some((objects, false)));
+    }
+    for i in 0..subtitle.num_rects {
+        let rect_ptr = unsafe { *subtitle.rects.add(i as usize) };
+        if rect_ptr.is_null() {
+            continue;
+        }
+        let rect = unsafe { &*rect_ptr };
+        let Some(bitmap) = rect_to_rgba(rect) else {
+            continue;
+        };
+        if !bitmap.pixels.iter().any(|p| p[3] > 0) {
+            continue;
+        }
+        had_imagery = true;
+        let Some(lines) = engine.recognize_pgs_object(&bitmap, params.language)? else {
+            return Ok(None);
+        };
+        debug!(
+            "PGS line OCR stream {} packet {} rect {} at ({},{}) {}x{}: {:?}",
+            params.stream_index,
+            params.packet_seq,
+            i,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            lines
+                .iter()
+                .map(|l| (l.text.as_str(), l.confidence, l.angle))
+                .collect::<Vec<_>>()
+        );
+        if lines.is_empty() {
+            continue;
+        }
+        let (rx, ry) = (rect.x, rect.y);
+        let left = lines.iter().map(|l| l.bbox.0).min().unwrap_or(0) + rx;
+        let top = lines.iter().map(|l| l.bbox.1).min().unwrap_or(0) + ry;
+        let right = lines.iter().map(|l| l.bbox.2).max().unwrap_or(0) + rx;
+        let bottom = lines.iter().map(|l| l.bbox.3).max().unwrap_or(0) + ry;
+        let mut heights: Vec<f32> = lines.iter().map(|l| l.line_height).collect();
+        heights.sort_by(|a, b| a.total_cmp(b));
+        objects.push(CueObject {
+            lines: pgs_lines::object_text_lines(&lines),
+            bbox: (left, top, right, bottom),
+            line_height: heights[heights.len() / 2],
+            rotated: lines.iter().any(|l| l.angle != 0.0),
+            canvas,
+            fill: bitmap.fill_color(),
+        });
+    }
+    objects.sort_by_key(|o| (o.bbox.1, o.bbox.0));
+    Ok(Some((objects, had_imagery)))
+}
+
+/// Flattens recognized objects into positioned lines for the SRT/ASS writers.
+fn pgs_objects_to_lines(objects: &[CueObject]) -> Vec<OcrLine> {
+    objects
+        .iter()
+        .flat_map(|o| {
+            o.lines.iter().map(move |text| OcrLine {
+                text: text.clone(),
+                bbox: Some(OcrBoundingBox {
+                    left: o.bbox.0,
+                    top: o.bbox.1,
+                    right: o.bbox.2,
+                    bottom: o.bbox.3,
+                }),
+                score: None,
+                color: None,
+                italic: false,
+            })
+        })
+        .collect()
 }
 
 /// Lines recognized from one subtitle rectangle. Bitmap rectangles carry their
@@ -2497,6 +2662,7 @@ mod tests {
             start_ms,
             end_ms,
             text: text.to_owned(),
+            ..Default::default()
         }
     }
 
@@ -2598,6 +2764,7 @@ mod tests {
             ocr_format,
             video_dimensions: None,
             ocr_engine,
+            canvas: None,
         }
     }
 

@@ -241,11 +241,13 @@ fn overlap_sanitization_truncates_earlier_block() {
             start_ms: 1000,
             end_ms: 3000,
             text: "a".to_string(),
+            ..Default::default()
         },
         SubtitleCue {
             start_ms: 2500,
             end_ms: 4000,
             text: "b".to_string(),
+            ..Default::default()
         },
     ];
     sanitize_cues(&mut cues, OcrFormat::Srt);
@@ -1878,6 +1880,7 @@ fn ocr_bitmap_rect_for_language(
         ocr_format: OcrFormat::Srt,
         video_dimensions: None,
         ocr_engine: backend,
+        canvas: None,
     };
     let (lines, visible) = super::ocr_pipeline::extract_subtitle_lines(
         &subtitle,

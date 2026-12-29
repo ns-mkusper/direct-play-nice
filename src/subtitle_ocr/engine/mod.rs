@@ -18,6 +18,7 @@ mod converters;
 mod factory;
 mod model_metadata;
 mod models;
+pub(in crate::subtitle_ocr) mod pgs;
 mod providers;
 mod runtime;
 mod types;
