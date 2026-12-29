@@ -222,7 +222,18 @@ jobs:
           "VCPKG_FEATURE_FLAGS": "manifests,binarycaching"
           "VCPKG_MAX_CONCURRENCY": 2
       - name: Install cargo-dist
-        run: ${{ matrix.install_dist }}
+        # The installers' default Axo artifact host can return HTTP 429. Fetch the
+        # same pinned binaries from the GitHub release; the PowerShell installer
+        # takes the URL as a parameter instead of reading INSTALLER_DOWNLOAD_URL.
+        env:
+          INSTALLER_DOWNLOAD_URL: https://github.com/axodotdev/cargo-dist/releases/download/v0.22.0
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            pwsh -NoProfile -Command "& ([scriptblock]::Create((irm '$INSTALLER_DOWNLOAD_URL/cargo-dist-installer.ps1'))) -ArtifactDownloadUrl '$INSTALLER_DOWNLOAD_URL'"
+          else
+            ${{ matrix.install_dist }}
+          fi
       # Get the dist-manifest
       - name: Fetch local artifacts
         uses: actions/download-artifact@v8.0.2
