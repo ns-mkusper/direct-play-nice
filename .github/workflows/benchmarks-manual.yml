@@ -452,10 +452,6 @@ jobs:
             export RUSTUP_HOME="$runner_rustup_home"
             export PATH="$runner_cargo_home/bin:$PATH"
           fi
-          binding_path="$(find "$runner_cargo_home/registry/src" "$CARGO_HOME/registry/src" -path '*/rusty_ffmpeg-0.16.7+ffmpeg.8/src/binding.rs' -print -quit 2>/dev/null || true)"
-          if [[ -n "$binding_path" ]]; then
-            export FFMPEG_BINDING_PATH="$binding_path"
-          fi
           cargo_toolchain=()
           if cargo +stable --version >/dev/null 2>&1; then
             cargo_toolchain=(+stable)
@@ -484,10 +480,6 @@ jobs:
             if [[ -x "$runner_cargo_home/bin/cargo" ]]; then
               export RUSTUP_HOME="$runner_rustup_home"
               export PATH="$runner_cargo_home/bin:$PATH"
-            fi
-            binding_path="$(find "$runner_cargo_home/registry/src" "$CARGO_HOME/registry/src" -path '*/rusty_ffmpeg-0.16.7+ffmpeg.8/src/binding.rs' -print -quit 2>/dev/null || true)"
-            if [[ -n "$binding_path" ]]; then
-              export FFMPEG_BINDING_PATH="$binding_path"
             fi
             cargo_toolchain=()
             if cargo +stable --version >/dev/null 2>&1; then
