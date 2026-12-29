@@ -543,9 +543,8 @@ jobs:
           echo "DPN_BENCH_CUDA_LD_LIBRARY_PATH=$joined_paths:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$joined_paths:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
 
-      - name: Run OCR benchmark (GPU attempt)
+      - name: Run OCR benchmark (GPU)
         id: ocr_gpu
-        continue-on-error: true
         shell: bash
         run: |
           set -euo pipefail
@@ -561,7 +560,6 @@ jobs:
             --sample-ms "200" \
             --ocr-max-jobs 2 \
             --jobs-per-gpu 1 \
-            --cuda-devices 0,1 \
             --require-gpu \
             --ort-lib /opt/direct-play-nice/ort116-runtime/lib \
             --env "LD_LIBRARY_PATH=/opt/direct-play-nice/cudnn8-runtime/usr/lib:/opt/direct-play-nice/cudnn9-runtime/lib:/opt/direct-play-nice/nvrtc12-runtime/lib:/opt/direct-play-nice/cuda12-runtime/lib:/opt/direct-play-nice/ort116-runtime/lib:/opt/direct-play-nice/ort122-runtime/lib:/opt/cuda/lib64:/usr/lib:${LD_LIBRARY_PATH:-}" \
@@ -572,41 +570,15 @@ jobs:
             --env "DPN_OCR_CUDA_CONV_ALGO=heuristic"
 
       - name: Validate OCR benchmark used GPU
-        if: always()
         shell: bash
         run: |
           set -euo pipefail
           if ! grep -q "OCR worker plan:.*gpu_available=true" benchmark_artifacts/ocr_gpu/run.log; then
-            echo "::warning title=OCR GPU attempt did not report gpu_available=true::Inspect benchmark_artifacts/ocr_gpu/run.log."
+            echo "::error title=OCR benchmark did not use the GPU::Inspect benchmark_artifacts/ocr_gpu/run.log."
+            exit 1
           fi
 
-      - name: Run OCR benchmark (CPU fallback)
-        if: steps.ocr_gpu.outcome != 'success'
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "::warning title=GPU OCR failed::Falling back to CPU OCR benchmark for this run."
-          bin="${{ steps.cached-bin.outputs.bin_path }}"
-          bash scripts/ocr-tools/run_ocr_stress_benchmark.sh \
-            --bin "$bin" \
-            --source "${{ steps.source.outputs.path }}" \
-            --run-dir benchmark_artifacts/ocr \
-            --output-name ocr.mp4 \
-            --ocr-engine pp-ocr-v3 \
-            --sub-mode force \
-            --max-source-seconds 600 \
-            --sample-ms "200" \
-            --ocr-max-jobs 2 \
-            --jobs-per-gpu 1 \
-            --cuda-devices 0,1 \
-            --ort-lib /opt/direct-play-nice/ort116-runtime/lib \
-            --env "LD_LIBRARY_PATH=/opt/direct-play-nice/cudnn8-runtime/usr/lib:/opt/direct-play-nice/cudnn9-runtime/lib:/opt/direct-play-nice/nvrtc12-runtime/lib:/opt/direct-play-nice/cuda12-runtime/lib:/opt/direct-play-nice/ort116-runtime/lib:/opt/direct-play-nice/ort122-runtime/lib:/opt/cuda/lib64:/usr/lib:${LD_LIBRARY_PATH:-}" \
-            --env "DPN_OCR_SKIP_CLS=1" \
-            --env "DPN_OCR_ALLOW_LEGACY_CUDA=1" \
-            --env "DPN_OCR_FORCE_CPU=1"
-
       - name: Promote OCR benchmark results
-        if: steps.ocr_gpu.outcome == 'success'
         shell: bash
         run: |
           set -euo pipefail
@@ -634,7 +606,6 @@ jobs:
             --sample-ms "200" \
             --ocr-max-jobs 2 \
             --jobs-per-gpu 1 \
-            --cuda-devices 0,1 \
             --min-ocr-space-rate 0.10 \
             --ort-lib /opt/direct-play-nice/ort116-runtime/lib \
             --env "LD_LIBRARY_PATH=/opt/direct-play-nice/cudnn8-runtime/usr/lib:/opt/direct-play-nice/cudnn9-runtime/lib:/opt/direct-play-nice/nvrtc12-runtime/lib:/opt/direct-play-nice/cuda12-runtime/lib:/opt/direct-play-nice/ort116-runtime/lib:/opt/direct-play-nice/ort122-runtime/lib:/opt/cuda/lib64:/usr/lib:${LD_LIBRARY_PATH:-}" \
@@ -658,6 +629,11 @@ jobs:
             --sub-mode skip \
             --max-source-seconds 300 \
             --sample-ms "200"
+          if ! grep -q "Video encoder selected: hardware" benchmark_artifacts/transcode/hw.log ||
+            grep -qE "retrying with software encoder|hardware disabled" benchmark_artifacts/transcode/hw.log; then
+            echo "::error title=Transcode benchmark did not use NVENC::Inspect benchmark_artifacts/transcode/hw.log."
+            exit 1
+          fi
 
       - name: Run resize benchmark
         shell: bash
@@ -670,7 +646,7 @@ jobs:
           DPN_RESIZE_HW_ACCEL: none
           DPN_RESIZE_CUDA: "1"
           DPN_RESIZE_CUDA_HW_ACCEL: nvenc
-          DPN_RESIZE_CUDA_REQUIRED: "0"
+          DPN_RESIZE_CUDA_REQUIRED: "1"
         run: |
           set -euo pipefail
           bin="${{ steps.cached-bin.outputs.bin_path }}"
