@@ -38,6 +38,10 @@ pub(crate) use types::{
 pub(crate) use transcoder::prelude::*;
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if servarr::safe_replacement::run_internal_media_inspection(env::args_os().skip(1))? {
+        return Ok(());
+    }
     if env::var_os("RUST_LOG").is_none() {
         env::set_var("RUST_LOG", "info");
     }

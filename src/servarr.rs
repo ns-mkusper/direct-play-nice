@@ -14,6 +14,10 @@ mod env_helpers;
 mod language;
 mod media_paths;
 mod path_policy;
+#[cfg(target_os = "linux")]
+mod safe_metadata;
+#[cfg(target_os = "linux")]
+pub(crate) mod safe_replacement;
 
 pub use api::{run_language_audit, ApiSettings, AuditOptions, RedownloadOptions};
 pub use cache::disable_writes as disable_cache_writes;

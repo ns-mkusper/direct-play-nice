@@ -28,6 +28,8 @@ pub(crate) struct ConversionParams<'a> {
     pub(crate) should_ocr: bool,
     pub(crate) ocr_stream_filter: &'a subtitle_ocr::OcrStreamFilter,
     pub(crate) audio_decode_error_limits: AudioDecodeErrorLimits,
+    pub(crate) strict_video_timing: bool,
+    pub(crate) strict_output_url: Option<&'a CStr>,
     pub(crate) hw_accel: HwAccel,
 }
 
@@ -42,6 +44,22 @@ impl ConversionParams<'_> {
             ..self
         }
     }
+}
+
+fn preserve_audio_name_for_mp4(metadata: Option<AVDictionary>) -> Option<AVDictionary> {
+    let mut metadata = metadata?;
+    let name = if metadata.get(cstr::cstr!("title"), None, 0).is_none() {
+        metadata
+            .get(cstr::cstr!("name"), None, 0)
+            .map(|entry| entry.value().to_owned())
+            .filter(|name| !name.as_bytes().is_empty())
+    } else {
+        None
+    };
+    if let Some(name) = name {
+        metadata = metadata.set(cstr::cstr!("title"), &name, 0);
+    }
+    Some(metadata)
 }
 
 fn handle_subtitle_decoder_failure(
@@ -86,6 +104,8 @@ pub(crate) fn convert_video_file(
         should_ocr,
         ocr_stream_filter,
         audio_decode_error_limits,
+        strict_video_timing,
+        strict_output_url,
         hw_accel,
     } = params;
     audio_decode_error_limits.validate()?;
@@ -101,10 +121,37 @@ pub(crate) fn convert_video_file(
         input_format_context.dump(0, input_file)?;
     }
 
-    let mut output_format_context = AVFormatContextOutput::create(output_file)?;
-
     let output_path_buf = cstr_to_path_buf(output_file);
     let output_path = output_path_buf.as_path();
+    let mut output_format_context = if let Some(url) = strict_output_url {
+        let format = match output_path.extension().and_then(|ext| ext.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("mp4") => cstr::cstr!("mp4"),
+            Some(ext) if ext.eq_ignore_ascii_case("m4v") => cstr::cstr!("ipod"),
+            _ => bail!("unsupported strict staging output format"),
+        };
+        AVFormatContextOutput::builder()
+            .format_name(format)
+            .filename(url)
+            .build()?
+    } else {
+        AVFormatContextOutput::create(output_file)?
+    };
+    if strict_video_timing {
+        let result = unsafe {
+            ffi::av_dict_copy(
+                &mut (*output_format_context.as_mut_ptr()).metadata,
+                (*input_format_context.as_ptr()).metadata,
+                0,
+            )
+        };
+        if result < 0 {
+            bail!(
+                "copying source container metadata failed: {}",
+                av_error_to_string(result)
+            );
+        }
+    }
+    let output_file = strict_output_url.unwrap_or(output_file);
 
     let mut stream_contexts: Vec<StreamProcessingContext> = Vec::new();
     let mut progress_tracker = create_progress_tracker(&mut input_format_context);
@@ -595,7 +642,12 @@ pub(crate) fn convert_video_file(
                 video_streams_added += 1;
             }
             ffi::AVMEDIA_TYPE_AUDIO => {
-                output_stream.set_metadata(stream.metadata().as_deref().cloned());
+                let metadata = stream.metadata().as_deref().cloned();
+                output_stream.set_metadata(if strict_video_timing {
+                    preserve_audio_name_for_mp4(metadata)
+                } else {
+                    metadata
+                });
                 let encoder = AVCodec::find_encoder(target_audio_codec).ok_or_else(|| {
                     anyhow!(
                         "Could not find {} encoder",
@@ -710,6 +762,16 @@ pub(crate) fn convert_video_file(
             }
         }
 
+        if strict_video_timing && media_type == ffi::AVMEDIA_TYPE_VIDEO {
+            if decode_context.time_base.num <= 0 || decode_context.time_base.den <= 0 {
+                bail!("strict video decoder time base is unavailable");
+            }
+            encode_context.set_time_base(decode_context.time_base);
+            output_stream.set_time_base(decode_context.time_base);
+            unsafe {
+                (*encode_context.as_mut_ptr()).flags |= ffi::AV_CODEC_FLAG_FRAME_DURATION as i32;
+            }
+        }
         let open_result = encode_context
             .open(None)
             .with_context(|| format!("Error opening {} encoder", media_label));
@@ -722,6 +784,12 @@ pub(crate) fn convert_video_file(
             } else {
                 return Err(err);
             }
+        }
+        if strict_video_timing && media_type == ffi::AVMEDIA_TYPE_VIDEO {
+            info!("Strict video timing: stream {} decoder time base {}/{}, encoder time base {}/{}, frame rate {}/{}",
+                stream.index, decode_context.time_base.num, decode_context.time_base.den,
+                encode_context.time_base.num, encode_context.time_base.den,
+                encode_context.framerate.num, encode_context.framerate.den);
         }
         if media_type == ffi::AVMEDIA_TYPE_SUBTITLE {
             sanitize_mov_text_encode_context_header(&mut encode_context);
@@ -738,6 +806,7 @@ pub(crate) fn convert_video_file(
             input_stream_index: InputStreamId::new(stream.index),
             output_stream_index: OutputStreamId::new(output_stream.index),
             media_type,
+            strict_video_timing,
             frame_buffer,
             resample_context,
             pts: AtomicI64::new(0),
@@ -1193,6 +1262,52 @@ mod tests {
 
     fn available_cuda_resize_prerequisites() -> CudaResizePrerequisites {
         CudaResizePrerequisites::new(true, true, true, true, true, true, true)
+    }
+
+    #[test]
+    fn mp4_audio_name_is_used_only_when_title_is_absent() {
+        let name = CString::new("Muzyka żółć").unwrap();
+        let dict = AVDictionary::new(cstr::cstr!("name"), &name, 0).set(
+            cstr::cstr!("handler_name"),
+            cstr::cstr!("SoundHandler"),
+            0,
+        );
+        let result = preserve_audio_name_for_mp4(Some(dict)).unwrap();
+        assert_eq!(
+            result.get(cstr::cstr!("title"), None, 0).unwrap().value(),
+            name.as_c_str()
+        );
+        assert_eq!(
+            result.get(cstr::cstr!("name"), None, 0).unwrap().value(),
+            name.as_c_str()
+        );
+        assert_eq!(
+            result
+                .get(cstr::cstr!("handler_name"), None, 0)
+                .unwrap()
+                .value(),
+            cstr::cstr!("SoundHandler")
+        );
+        let existing = AVDictionary::new(cstr::cstr!("name"), &name, 0).set(
+            cstr::cstr!("title"),
+            cstr::cstr!("Other"),
+            0,
+        );
+        let result = preserve_audio_name_for_mp4(Some(existing)).unwrap();
+        assert_eq!(
+            result.get(cstr::cstr!("title"), None, 0).unwrap().value(),
+            cstr::cstr!("Other")
+        );
+        assert_eq!(
+            result.get(cstr::cstr!("name"), None, 0).unwrap().value(),
+            name.as_c_str()
+        );
+        let empty = AVDictionary::new(cstr::cstr!("name"), cstr::cstr!(""), 0);
+        assert!(preserve_audio_name_for_mp4(Some(empty))
+            .unwrap()
+            .get(cstr::cstr!("title"), None, 0)
+            .is_none());
+        assert!(preserve_audio_name_for_mp4(None).is_none());
     }
 
     #[test]
